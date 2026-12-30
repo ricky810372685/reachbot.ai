@@ -20,13 +20,13 @@ function isolated(options) {
   return createApp({...options, gmailOptions:{fetch:blocked}, mahOptions:{...options.mahOptions,execute:blocked}});
 }
 
-async function connect(run) {
-  const home = await fetch(run.url + '?productId=default');
+async function connect(run, productId = 'default') {
+  const home = await fetch(run.url + '?productId=' + productId);
   assert.equal(home.status, 200);
   assert.equal(home.redirected, true);
   const {origin, searchParams} = new URL(home.url);
   assert.equal(searchParams.get('projectId'), run.projectId);
-  assert.equal(searchParams.get('productId'), 'default');
+  assert.equal(searchParams.get('productId'), productId);
   assert.deepEqual(await home.text(), readFileSync('public/index.html', 'utf8'));
   const adapter = createWorkbenchAdapter({
     location: {href:home.url, hash:'#settings'},
@@ -36,14 +36,16 @@ async function connect(run) {
   return {adapter, project:await adapter.refresh()};
 }
 
-test('原版工作台的 23 个前端文件、文件名和内容逐字节一致', () => {
+test('仅驱动设置涉及的三个前端文件可变，其余 20 个文件与原版逐字节一致', () => {
   // components/app a774b4f54253779053015d3e82aaf131bfa2bf04, public tree dea9dc93
   const paths = readdirSync('public', {recursive:true, withFileTypes:true})
     .filter(item => item.isFile()).map(item => item.parentPath+'/'+item.name).sort();
   assert.equal(paths.length, 23);
+  const allowed = ['public/core/adapter.js','public/index.html','public/views/settings-view.js'];
+  assert.deepEqual(paths.filter(name=>allowed.includes(name)),allowed);
   const fingerprint = createHash('sha256');
-  for (const name of paths) fingerprint.update(name).update('\0').update(readFileSync(name));
-  assert.equal(fingerprint.digest('hex'), '8b33f41a3f33a7efaac58cde03e06d8334e678c40ef21b010ceba6aa737b6421');
+  for (const name of paths.filter(name=>!allowed.includes(name))) fingerprint.update(name).update('\0').update(readFileSync(name));
+  assert.equal(fingerprint.digest('hex'), '2cc007f72d2d9c7c2407dfebc5331ea282fd30c8583e92f6a690f73632ac7714');
 });
 
 test('原版设置适配器能读写全自动推广，切换引擎并重启后保留同一日程', async t => {
@@ -116,4 +118,99 @@ test('不打开未绑定目录、仓内路径或硬链接到其他数据的文�
   await assert.rejects(boot(),/独立私有数据/);
   assert.equal(readFileSync(file,'utf8'),'foreign');
   await assert.rejects(startWorkbench(isolated,{parent:process.cwd(),port:0}),/独立私有数据/);
+});
+
+test('设置切换只影响新提交的任务，所有产品共享，正常重启保留选择', async t => {
+  const parent = workspace(t);
+  const calls = [];
+  const first = Promise.withResolvers();
+  const factory = options => createApp({
+    ...options,
+    gmailOptions:{fetch:async()=>assert.fail('Unexpected Gmail request')},
+    mahOptions:{
+      ...options.mahOptions,
+      detect:async id=>({[id]:{installed:true}}),
+      execute:async id=>{
+        calls.push(id);
+        if(calls.length===1)await first.promise;
+        return {value:{text:id}};
+      },
+    },
+  });
+  const boot = engine => startWorkbench(factory,{parent,port:0,engine});
+  let run = await boot();
+  const schema = {type:'object',required:['text'],properties:{text:{type:'string'}},additionalProperties:false};
+  const generate = key => run.app.dispatch.generate('fixture',{key},schema,{kind:'market'});
+  try {
+    const {adapter,project} = await connect(run);
+    assert.deepEqual(project.engine,{id:'codex',version:1});
+    const nextProduct = async name=>{
+      const response=await fetch(run.url+'api/products/create',{
+        method:'POST',headers:{origin:new URL(run.url).origin,'content-type':'application/json','x-csrf-token':adapter.state.raw.csrf},
+        body:JSON.stringify({name,siteUrl:'https://example.test/',audience:'',signature:'',domain:'',expectedVersion:adapter.currentProject().metadata.version}),
+      });
+      assert.equal(response.status,200);
+      const {product}=await response.json();
+      return (await connect(run,product.id)).adapter;
+    };
+    const second = await nextProduct('Second');
+    const pending = generate('first');
+    assert.deepEqual(calls,['codex']);
+    await second.updateEngine({id:'antigravity',expectedVersion:1});
+    assert.deepEqual(second.currentProject().engine,{id:'antigravity',version:2});
+    await assert.rejects(adapter.updateEngine({id:'codex',expectedVersion:1}),{code:'ENGINE_CONFLICT'});
+    const current = await adapter.refresh();
+    assert.deepEqual(current.engine,second.currentProject().engine);
+    assert.deepEqual(current.automation,project.automation);
+    assert.deepEqual(current.gmail,project.gmail);
+    assert.equal(current.mail.enabled,project.mail.enabled);
+    assert.deepEqual(current.config,project.config);
+    assert.equal((await nextProduct('Third')).currentProject().engine.id,'antigravity');
+    assert.equal((await generate('second')).content.text,'antigravity');
+    first.resolve();
+    assert.equal((await pending).content.text,'codex');
+    assert.deepEqual(calls,['codex','antigravity']);
+    assert.deepEqual(run.app.store.db.prepare('SELECT engine FROM agent_tasks ORDER BY rowid').all().map(r=>r.engine),calls);
+    await run.close();
+    run = await boot();
+    const restarted = await connect(run);
+    assert.deepEqual(restarted.project.engine,{id:'antigravity',version:2});
+    assert.equal(run.app.dispatch.engine,'antigravity');
+    await restarted.adapter.updateEngine({id:'codex',expectedVersion:2});
+    assert.equal((await generate('third')).content.text,'codex');
+    assert.deepEqual(restarted.adapter.currentProject().engine,{id:'codex',version:3});
+    await run.close();
+    run = await boot('antigravity');
+    assert.equal(run.app.dispatch.engine,'antigravity');
+    await run.close();
+    run = await boot();
+    assert.equal(run.app.dispatch.engine,'codex');
+  } finally {
+    first.resolve();
+    await run.close();
+  }
+});
+
+test('驱动拒绝非法输入、无凭据请求和不可运行的 CLI，不改变已有配置', async t => {
+  const probes=[];
+  const factory = options => isolated({...options,mahOptions:{...options.mahOptions,
+    detect:async id=>{probes.push(id);return {[id]:{installed:false}};}}});
+  const run = await startWorkbench(factory,{parent:workspace(t),port:0});
+  try {
+    const {adapter,project} = await connect(run);
+    const body={id:'antigravity',expectedVersion:1};
+    const post = headers=>fetch(run.url+'api/engine',{method:'POST',headers:{'content-type':'application/json',...headers},body:JSON.stringify(body)});
+    assert.equal((await post({origin:new URL(run.url).origin})).status,403);
+    assert.equal((await post({origin:'https://other.example','x-csrf-token':adapter.state.raw.csrf})).status,403);
+    for(const invalid of [{...body,id:'custom'}, {...body,path:'agy'}, {...body,expectedVersion:0}, {id:'codex'}]){
+      await assert.rejects(adapter.updateEngine(invalid),{code:'BODY_INVALID'});
+    }
+    assert.deepEqual(probes,[]);
+    await assert.rejects(adapter.updateEngine(body),{code:'ENGINE_UNAVAILABLE'});
+    assert.deepEqual(probes,['antigravity']);
+    assert.deepEqual(adapter.currentProject().engine,project.engine);
+    assert.equal(run.app.dispatch.engine,'codex');
+    assert.equal(run.app.store.db.prepare('SELECT COUNT(*) n FROM workbench_engine').get().n,0);
+    assert.deepEqual(run.app.dispatch.list(),[]);
+  } finally { await run.close(); }
 });

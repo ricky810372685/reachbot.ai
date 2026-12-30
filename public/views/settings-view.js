@@ -1,5 +1,5 @@
 import {t,languagePreference,words,automationLines} from '../core/i18n.js';
-import {syncCustomSelect,enhanceTimeInput} from '../components/custom-select.js';
+import {syncCustomSelect,enhanceTimeInput,enhanceSelect} from '../components/custom-select.js';
 import {openModal,closeModal,showToast} from '../components/modal.js';
 import {openOutreachReview,currentCampaignDrafts,campaignIssues} from './tasks-view.js';
 const fields={
@@ -561,6 +561,18 @@ function init(adapter){
 function feedback(message,invalid=false,failed=false){const element=document.getElementById('settings-feedback');element.textContent=message;element.setAttribute('role',failed?'alert':'status');invalid?document.getElementById('pref-custom-timezone')?.setAttribute('aria-invalid','true'):document.getElementById('pref-custom-timezone')?.removeAttribute('aria-invalid')}
 // Both parts of the form share a draft, even when saving it takes two requests.
 const savingPrefs=adapter=>Boolean(prefsDraft?.saving||adapter.isBusy?.('/api/config'));
+function renderEngineSettings(adapter,project){
+ const host=document.getElementById('engine-settings');
+ const select=document.getElementById('pref-engine');
+ if(!host||!select)return;
+ host.hidden=!project.engine;
+ if(!project.engine)return;
+ document.getElementById('pref-engine-label').textContent=words('AI 驱动','AI engine','AI エンジン','KI-Engine');
+ document.getElementById('pref-engine-description').textContent=words('适用于所有产品，从下一个 AI 任务开始生效。','Applies to all products, starting with the next AI task.','すべての製品に適用され、次の AI タスクから有効になります。','Gilt für alle Produkte ab der nächsten KI-Aufgabe.');
+ select.value=project.engine.id;
+ select.disabled=!adapter.canWrite('/api/engine')||Boolean(adapter.isBusy?.('/api/engine'));
+ enhanceSelect(select);
+}
 export function renderSettingsView(ctx) {
   const {adapter}=ctx;
   const project=adapter.currentProject();if(!prefsDraft||owner!==adapter.state.currentProjectId||ownerEpoch!==adapter.state.projectEpoch||(!initializedTrusted&&adapter.state.trusted))init(adapter);
@@ -573,6 +585,7 @@ export function renderSettingsView(ctx) {
     if(error?.field===id)input.setAttribute('aria-invalid','true');
     else input.removeAttribute('aria-invalid');
   }
+  renderEngineSettings(adapter,project);
   const lang=document.getElementById('pref-language');lang.value=languagePreference();syncCustomSelect(lang);
   const timezone=document.getElementById('pref-timezone');
   // Older embedded pages can still have an unsaved time-zone field during an update.
@@ -612,7 +625,15 @@ export function renderSettingsView(ctx) {
 export function bindSettingsEvents(ctx) {
   const {adapter,onRenderAll,onLanguageChanged}=ctx;
   document.getElementById('pref-language').addEventListener('change',event=>{adapter.setLanguage(event.target.value);onLanguageChanged();showToast(t('toast_lang'))});
-  const change=event=>{if(event.target?.closest?.('#automation-settings'))return;if(!prefsDraft)init(adapter);if(event.target.id==='pref-language'||savingPrefs(adapter))return;if(quotaKeys.some(key=>event.target.id==='pref-'+key)){prefsDraft.quotas[event.target.id.slice(5)]=event.target.value;error=null;renderSettingsView(ctx);return;}if(Object.hasOwn(fields,event.target.id)){
+  document.getElementById('pref-engine')?.addEventListener('change',event=>{
+    const engine=adapter.currentProject().engine;
+    const id=event.target.value;
+    if(!engine)return;
+    event.target.value=engine.id;syncCustomSelect(event.target);
+    if(id===engine.id||!adapter.canWrite('/api/engine')||adapter.isBusy?.('/api/engine'))return;
+    void ctx.runAction(()=>adapter.updateEngine({id,expectedVersion:engine.version}),{success:words('AI 驱动已切换。','AI engine switched.','AI エンジンを切り替えました。','KI-Engine gewechselt.')});
+  });
+  const change=event=>{if(event.target?.closest?.('#automation-settings')||event.target?.closest?.('#engine-settings'))return;if(!prefsDraft)init(adapter);if(event.target.id==='pref-language'||savingPrefs(adapter))return;if(quotaKeys.some(key=>event.target.id==='pref-'+key)){prefsDraft.quotas[event.target.id.slice(5)]=event.target.value;error=null;renderSettingsView(ctx);return;}if(Object.hasOwn(fields,event.target.id)){
     prefsDraft.values[fields[event.target.id][0]]=event.target.value;
     error=null;renderSettingsView(ctx);return;
   }if(event.target.id==='pref-confirmed'){prefsDraft.confirmed=event.target.checked;error=null;renderSettingsView(ctx);return;}if(event.target.id==='pref-timezone'||event.target.id==='pref-custom-timezone'){prefsDraft.timezone=event.target.value;error=null;renderSettingsView(ctx)}};

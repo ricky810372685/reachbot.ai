@@ -168,6 +168,23 @@
         <form id="prefs-form" class="prefs-form" novalidate>
           <section id="automation-settings" class="prefs-group"></section>
 
+          <section id="engine-settings" class="prefs-group" hidden>
+            <div class="prefs-card">
+              <div class="pref-row pref-row-language">
+                <div class="pref-label">
+                  <label id="pref-engine-label" for="pref-engine">AI 驱动</label>
+                  <span id="pref-engine-description">适用于所有产品，从下一个 AI 任务开始生效。</span>
+                </div>
+                <span class="select-wrap select-compact">
+                  <select id="pref-engine" aria-describedby="pref-engine-description">
+                    <option value="codex">Codex</option>
+                    <option value="antigravity">Antigravity</option>
+                  </select>
+                </span>
+              </div>
+            </div>
+          </section>
+
           <section class="prefs-group">
             <h2 data-i18n="sec_mailbox">邮箱与发信</h2>
             <div class="prefs-card">

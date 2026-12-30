@@ -1,3 +1,4 @@
+import { fail } from './config.mjs';
 import { spawn } from 'node:child_process';
 import { mkdtemp, writeFile, rm } from 'node:fs/promises';
 import { homedir, tmpdir } from 'node:os';
@@ -278,4 +279,57 @@ export async function execute(id, { prompt, schema }, { signal, timeoutMs = 180_
     const result = await runChild(commands.get(id), args, input, { cwd, signal, timeoutMs });
     return readResult(id, result);
   });
+}
+
+// One workbench owns all product dispatchers. A task keeps the engine recorded
+// in agent_tasks when it was submitted, even if this setting changes later.
+export class EnginePreference {
+  constructor(store, { engine, defaultEngine = 'codex', detect = detectEngines } = {}) {
+    this.store = store;
+    this.detect = detect;
+    this.dispatchers = new Set();
+    store.db.exec(`CREATE TABLE IF NOT EXISTS workbench_engine (
+      singleton INTEGER PRIMARY KEY CHECK(singleton = 1),
+      id TEXT NOT NULL CHECK(id IN ('codex', 'antigravity')),
+      version INTEGER NOT NULL
+    )`);
+    const saved = store.db.prepare('SELECT id, version FROM workbench_engine WHERE singleton = 1').get();
+    this.current = { id: engine ?? saved?.id ?? defaultEngine, version: saved?.version ?? 1 };
+  }
+
+  attach(dispatcher) {
+    dispatcher.engine = this.current.id;
+    this.dispatchers.add(dispatcher);
+  }
+
+  async update(body, productStore) {
+    if (!body || typeof body !== 'object' || Array.isArray(body) ||
+        Object.keys(body).sort().join(' ') !== 'expectedVersion id' || !validEngine(body.id) ||
+        !Number.isSafeInteger(body.expectedVersion) || body.expectedVersion < 1) {
+      fail('BODY_INVALID', '请核对 AI 驱动。');
+    }
+    const { id, expectedVersion } = body;
+    const check = () => {
+      productStore.assertProject();
+      this.store.assertProject();
+      if (expectedVersion !== this.current.version) {
+        fail('ENGINE_CONFLICT', '其他窗口已更改 AI 驱动，请重新核对。', 409);
+      }
+    };
+    check();
+    if (id === this.current.id) return this.current;
+
+    // Only run the version probe. No model prompt or credentials are sent.
+    const installed = await this.detect(id);
+    if (!installed[id]?.installed) fail('ENGINE_UNAVAILABLE', '请先安装所选驱动，并确认本机可以运行。', 409);
+
+    const next = { id, version: expectedVersion + 1 };
+    this.store.transaction(() => {
+      check();
+      this.store.db.prepare('INSERT OR REPLACE INTO workbench_engine VALUES(1, ?, ?)').run(id, next.version);
+    });
+    this.current = next;
+    for (const dispatcher of this.dispatchers) dispatcher.engine = id;
+    return next;
+  }
 }

@@ -4,6 +4,7 @@ import {PromotionAutomation} from './automation.mjs';
 import {Campaign} from './campaign.mjs';
 import {createOperations} from '../public/core/operations.js';
 import {MahDispatch} from './mah-dispatch.mjs';
+import {EnginePreference} from './engine.mjs';
 import {planMarkets} from './market-plan.mjs';
 import {scoreChannels} from './channel-score.mjs';
 import {generateBrief,ProductBriefs} from './product-brief.mjs';
@@ -73,7 +74,9 @@ export function createApp({dataPath,projectId,projectRoot=fileURLToPath(new URL(
  const products=productContext?.products??new Products(store,dataPath);
  const canImportSnapshot=()=>productId==='default'&&new URL(products.get(productId).siteUrl).origin==='https://app.domore.bot';
  const contexts=productContext?.contexts??new Map();
+ const enginePreference=productContext?.enginePreference??new EnginePreference(store,mahOptions);
  const dispatch=new MahDispatch({...mahOptions,store,projectRoot,projectId});
+ enginePreference.attach(dispatch);
  const generate=dispatch.generate.bind(dispatch);
  const library=new Library(store,()=>products.get(productId),libraryOptions);
  const briefs=new ProductBriefs(store,library,()=>products.get(productId),libraryOptions.generateBrief??((site,language,bindTask)=>generateBrief(site,language,{generate,bindTask})),dispatch);
@@ -152,7 +155,7 @@ export function createApp({dataPath,projectId,projectRoot=fileURLToPath(new URL(
   const materials=canImportSnapshot()?store.materials():null;
   const libraryView=briefs.state();
   libraryView.monitor={...libraryView.monitor,automation:daily.view('website')};
-  return {...(entryInstanceId?{entryInstanceId}:{}),projectId,productId,product:products.get(productId),products:products.list(),automation:automation.state(),distributionTasks:distributionTasks.list(),formArchives:distributionTasks.listArchives(),library:libraryView,gmail:gmail.state(),mail:mailState,live:{...live.state(),automation:daily.view('discovery'),aiTasks:dispatch.list()},snapshotAt:now.toISOString(),today:dailyReport.current(now),csrf,config,configVersion:store.configVersion(),formalEnabled:mailState.enabled,progress:progress(),usage:{mode:'calls',actualTokens:null},schedule:{definition:schedulePreview(config),binding:run?.schedule?{status:run.schedule.status,boundAt:run.schedule.boundAt??null}:null,formalEnabled:false,execution:run?.scheduledRun??null},runControl:control.project(),submission:submission.project(),replies:replies.project(),writing:{drafts:writing.list().map(d=>writing.publicDraft(d)),simulation:true},ledger:{runs:ledger.list().map(publicLedgerRun),states:marketStates,simulation:true},discovery:{runs:discovery.list().filter(r=>!r.topicId).map(publicDiscoveryRun),plans:keywordPlans,simulation:true},canImportSnapshot:canImportSnapshot(),materials,snapshotAssetPreferences:materials?library.snapshotPreferences(materials.version):{},removedSnapshotAssets:materials?library.removedSnapshotAssets(materials.version):[],materialHistory:store.materialHistory(),reports};
+  return {...(entryInstanceId?{entryInstanceId}:{}),projectId,productId,product:products.get(productId),products:products.list(),engine:enginePreference.current,automation:automation.state(),distributionTasks:distributionTasks.list(),formArchives:distributionTasks.listArchives(),library:libraryView,gmail:gmail.state(),mail:mailState,live:{...live.state(),automation:daily.view('discovery'),aiTasks:dispatch.list()},snapshotAt:now.toISOString(),today:dailyReport.current(now),csrf,config,configVersion:store.configVersion(),formalEnabled:mailState.enabled,progress:progress(),usage:{mode:'calls',actualTokens:null},schedule:{definition:schedulePreview(config),binding:run?.schedule?{status:run.schedule.status,boundAt:run.schedule.boundAt??null}:null,formalEnabled:false,execution:run?.scheduledRun??null},runControl:control.project(),submission:submission.project(),replies:replies.project(),writing:{drafts:writing.list().map(d=>writing.publicDraft(d)),simulation:true},ledger:{runs:ledger.list().map(publicLedgerRun),states:marketStates,simulation:true},discovery:{runs:discovery.list().filter(r=>!r.topicId).map(publicDiscoveryRun),plans:keywordPlans,simulation:true},canImportSnapshot:canImportSnapshot(),materials,snapshotAssetPreferences:materials?library.snapshotPreferences(materials.version):{},removedSnapshotAssets:materials?library.removedSnapshotAssets(materials.version):[],materialHistory:store.materialHistory(),reports};
  });
 
  const operations=createOperations();
@@ -316,11 +319,15 @@ export function createApp({dataPath,projectId,projectRoot=fileURLToPath(new URL(
     return dailyReport.get(req.url.split('/').at(-1));
    }));
   }
-  if(req.method==='POST'&&['/api/open-external','/api/automation','/api/tasks/create','/api/tasks/update','/api/tasks/toggle','/api/tasks/delete','/api/forms/archive','/api/products/create','/api/products/update','/api/live/search','/api/live/strategy','/api/live/pause','/api/live/save','/api/live/schedule','/api/schedule/bind','/api/schedule/tick','/api/daily-report/generate','/api/run-control/enable','/api/run-control/recover','/api/run-control/stop','/api/reply-followup/poll','/api/reply-followup/step','/api/reply-followup/recover','/api/reply-followup/followup','/api/reply-followup/verify','/api/submission/submit','/api/submission/verify','/api/submission/controlled-switch','/api/local-writing/demo','/api/local-writing/restore-materials','/api/materials/import','/api/config','/api/stop','/api/enable','/api/discovery/create','/api/discovery/step','/api/discovery/recover','/api/discovery/resume','/api/editorial-ledger/create','/api/editorial-ledger/step','/api/editorial-ledger/resume','/api/editorial-ledger/recover','/api/editorial-ledger/submit','/api/editorial-ledger/disposition','/api/editorial-ledger/wait','/api/editorial-ledger/reopen'].includes(req.url)){
+  if(req.method==='POST'&&['/api/open-external','/api/engine','/api/automation','/api/tasks/create','/api/tasks/update','/api/tasks/toggle','/api/tasks/delete','/api/forms/archive','/api/products/create','/api/products/update','/api/live/search','/api/live/strategy','/api/live/pause','/api/live/save','/api/live/schedule','/api/schedule/bind','/api/schedule/tick','/api/daily-report/generate','/api/run-control/enable','/api/run-control/recover','/api/run-control/stop','/api/reply-followup/poll','/api/reply-followup/step','/api/reply-followup/recover','/api/reply-followup/followup','/api/reply-followup/verify','/api/submission/submit','/api/submission/verify','/api/submission/controlled-switch','/api/local-writing/demo','/api/local-writing/restore-materials','/api/materials/import','/api/config','/api/stop','/api/enable','/api/discovery/create','/api/discovery/step','/api/discovery/recover','/api/discovery/resume','/api/editorial-ledger/create','/api/editorial-ledger/step','/api/editorial-ledger/resume','/api/editorial-ledger/recover','/api/editorial-ledger/submit','/api/editorial-ledger/disposition','/api/editorial-ledger/wait','/api/editorial-ledger/reopen'].includes(req.url)){
    if(req.headers.origin!==origin||req.headers['x-csrf-token']!==csrf)fail('CSRF_DENIED','页面验证已失效，请刷新后重试。',403);
    if(req.headers['content-type']!=='application/json')fail('BODY_INVALID','请使用有效的配置格式。',415);
    const chunks=[];let size=0;for await(const chunk of req){size+=chunk.length;if(size>8192)fail('BODY_TOO_LARGE','配置内容过大，请缩减后重试。',413);chunks.push(chunk)}
    let body;try{body=JSON.parse(Buffer.concat(chunks).toString())}catch{fail('BODY_INVALID','配置内容无法读取，请检查后重试。')}
+   if(req.url==='/api/engine'){
+    claim(body);
+    return json(200,{engine:await enginePreference.update(body,store)});
+   }
    if(req.url==='/api/open-external'){
     if(!body||typeof body!=='object'||Array.isArray(body)||Object.keys(body).length!==1||!Object.hasOwn(body,'url'))fail('EXTERNAL_URL_INVALID','请提供有效的公开网页链接。');
     const targetUrl=parsePublicExternalUrl(body.url);
@@ -424,7 +431,7 @@ export function createApp({dataPath,projectId,projectRoot=fileURLToPath(new URL(
  const pending=new Set();
  function runtime(id){
   if(id==='default')return result;
-  if(!contexts.has(id)){contexts.set(id,createApp({dataPath:products.path(id),projectId,projectRoot,mahOptions,entryInstanceId,submissionOptions,replyOptions,runControlOptions,dailyReportOptions,scheduleOptions,assetDownloadOptions,liveOptions,libraryOptions,gmailOptions,mailOptions,openExternal,productContext:{productId:id,products,contexts,server:()=>productContext?.server()??server}}));contexts.get(id).daily.start()}
+  if(!contexts.has(id)){contexts.set(id,createApp({dataPath:products.path(id),projectId,projectRoot,mahOptions,entryInstanceId,submissionOptions,replyOptions,runControlOptions,dailyReportOptions,scheduleOptions,assetDownloadOptions,liveOptions,libraryOptions,gmailOptions,mailOptions,openExternal,productContext:{productId:id,products,contexts,enginePreference,server:()=>productContext?.server()??server}}));contexts.get(id).daily.start()}
   return contexts.get(id);
  }
  const tick=async()=>{if(closing)return;for(const product of products.list()){const target=runtime(product.id);const work=(async()=>{await target.automation.tick();await Promise.allSettled([target.daily.receive(),target.mail.tick(),target.queue.tick()]);})();pending.add(work);work.finally(()=>pending.delete(work));}await Promise.all([...pending]);};

@@ -46,7 +46,7 @@ function acquire(parent) {
     lock.exec('BEGIN EXCLUSIVE');
   } catch (error) {
     lock.close();
-    if (error.errcode === 5) throw new LaunchError('此工作台已在运行，请先停止原进程再切换引擎。');
+    if (error.errcode === 5) throw new LaunchError('此工作台已在运行，请在设置中切换 AI 驱动。');
     throw error;
   }
   return { projectId, dataPath: join(dir, 'state.sqlite'), release: () => lock.close() };
@@ -78,8 +78,8 @@ function entry(app, projectId) {
   });
 }
 
-export async function startWorkbench(createApp, { parent = join(homedir(), '.reachbot-ai'), engine = 'codex', port = 4318 } = {}) {
-  if (!validEngine(engine)) throw new LaunchError('请选择 codex 或 antigravity。');
+export async function startWorkbench(createApp, { parent = join(homedir(), '.reachbot-ai'), engine, defaultEngine = 'codex', port = 4318 } = {}) {
+  if (!validEngine(engine ?? defaultEngine)) throw new LaunchError('请选择 codex 或 antigravity。');
   if (!Number.isInteger(port) || port < 0 || port > 65535) throw new LaunchError('请检查 REACHBOT_PORT。');
   const { projectId, dataPath, release } = acquire(parent);
   let app, closing;
@@ -87,7 +87,7 @@ export async function startWorkbench(createApp, { parent = join(homedir(), '.rea
     try { await app?.close(); } finally { release(); }
   })();
   try {
-    app = createApp({ projectRoot, projectId, dataPath, port, mahOptions: { engine } });
+    app = createApp({ projectRoot, projectId, dataPath, port, mahOptions: { engine, defaultEngine } });
     entry(app, projectId);
     let onError;
     const failed = new Promise((_, reject) => {
@@ -108,11 +108,13 @@ export async function launch(createApp) {
     const selected = process.argv[2] || process.env.REACHBOT_ENGINE;
     if (selected && !validEngine(selected)) throw new LaunchError('请选择 codex 或 antigravity。');
     const available = await detectEngines(selected);
-    const engine = selected || (available.codex.installed || !available.antigravity.installed ? 'codex' : 'antigravity');
-    if (!available[engine].installed) console.warn('未检测到所选引擎，请安装并登录 ' + (engine === 'codex' ? 'codex' : 'agy') + ' 后使用 AI 任务。');
+    const defaultEngine = available.codex.installed || !available.antigravity.installed ? 'codex' : 'antigravity';
     const run = await startWorkbench(createApp, {
-      parent: process.env.REACHBOT_DATA_DIR, engine, port: Number(process.env.REACHBOT_PORT ?? 4318),
+      parent: process.env.REACHBOT_DATA_DIR, engine: selected || undefined, defaultEngine,
+      port: Number(process.env.REACHBOT_PORT ?? 4318),
     });
+    const engine = run.app.dispatch.engine;
+    if (!available[engine].installed) console.warn('未检测到所选引擎，请安装并登录 ' + (engine === 'codex' ? 'codex' : 'agy') + ' 后使用 AI 任务。');
     console.log('ReachBot (' + engine + ') ' + run.url);
     for (const signal of ['SIGINT', 'SIGTERM']) process.once(signal, () => {
       run.close().then(() => process.exit(0), () => process.exit(1));
