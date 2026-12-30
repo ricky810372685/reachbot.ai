@@ -55,7 +55,7 @@ function pendingSiteMedia(project){
 const libraryDrafts=new WeakMap();
 const owner=adapter=>JSON.stringify([adapter.state.currentProjectId,adapter.state.projectEpoch,adapter.currentProject().productId]);
 export function hasLibraryDraft(adapter){const draft=libraryDrafts.get(adapter);if(draft?.owner!==owner(adapter)){libraryDrafts.delete(adapter);return false}return Boolean(draft?.dirty)}
-export function discardLibraryDraft(adapter){libraryDrafts.delete(adapter)}
+export function discardLibraryDraft(adapter){libraryDrafts.delete(adapter);profileDrafts.delete(adapter)}
 const fields=[
  ['positioning',1000,['产品定位','Positioning','製品の位置づけ','Positionierung']],
  ['features',1000,['核心功能','Key features','主な機能','Kernfunktionen']],
@@ -651,12 +651,52 @@ function renderAssets(ctx){
     }
   }
 }
+// A draft belongs only to this open page, product and original revision.
+const profileDrafts=new WeakMap();
+function profileDraft(adapter,identity,version){
+ const draft=profileDrafts.get(adapter);
+ if(draft?.identity===identity&&draft.version===version)return draft;
+ profileDrafts.delete(adapter);
+}
+export function hasProfileDraft(adapter){
+ return profileDrafts.has(adapter)&&Boolean(profileDraft(adapter,owner(adapter),adapter.currentProject().metadata?.version));
+}
 function openEditProfileModal(ctx){
  if(!ctx.adapter.canWrite('/api/products/update')||libraryBusy(ctx.adapter.currentProject().library))return;
  const {adapter}=ctx,meta=adapter.currentProject().metadata;
  if(!meta)return;
+ const identity=owner(adapter),editFields={};
+ const draft=profileDraft(adapter,identity,meta.version);
+ const baseline=meta.version;
+ const status=el('p'),cancel=el('button',t('cancel'));
+ const dirty=()=>Object.entries(editFields).some(([key,input])=>input.value!==(meta[key]??''));
+ let saving=false,confirming=false;
+ function dismiss(source){
+  if(saving||source==='backdrop')return;
+  if(!dirty()||(source==='cancel'&&confirming)){
+   profileDrafts.delete(adapter);
+   closeModal();return;
+  }
+  confirming=true;
+  status.setAttribute('role','status');
+  status.textContent=words('修改尚未保存。请继续编辑，或选择「放弃修改」。','Unsaved changes. Continue editing or choose Discard changes.','未保存の変更があります。編集を続けるか、変更を破棄してください。','Nicht gespeicherte Änderungen. Weiter bearbeiten oder Änderungen verwerfen.');
+  cancel.textContent=words('放弃修改','Discard changes','変更を破棄','Änderungen verwerfen');
+ }
+ function remember(){
+  clearWarning();
+  if(identity!==owner(adapter))return;
+  if(!dirty()){profileDrafts.delete(adapter);return}
+  const values=Object.fromEntries(Object.entries(editFields).map(([key,input])=>[key,input.value]));
+  profileDrafts.set(adapter,{identity,version:baseline,values});
+ }
+ function clearWarning(){
+  if(!confirming)return;
+  confirming=false;
+  cancel.textContent=t('cancel');
+  status.textContent='';
+ }
  openModal(words('编辑资料','Edit details','製品情報を編集','Produktdaten bearbeiten'),body=>{
-  const form=el('form'),editFields={};
+  const form=el('form');
   form.className='compose-mail';
   const specs=[
    ['name',words('产品名称','Product name','製品名','Produktname'),true,'text',200],
@@ -664,33 +704,45 @@ function openEditProfileModal(ctx){
    ['signature',words('发信署名（选填）','Signature (optional)','署名（任意）','Signatur (optional)'),false,'text',200]
   ];
   for(const [key,caption,required,type,maxLength] of specs){
-   const f=makeModalField(caption,'input',meta[key]??'');
+   const f=makeModalField(caption,'input',draft?.values[key]??meta[key]??'');
    f.input.required=required;
    f.input.type=type;
    f.input.maxLength=maxLength;
+   f.input.oninput=remember;
    editFields[key]=f.input;
    form.append(f.wrap);
   }
-  const status=el('p');status.className='tasks-feedback';status.setAttribute('role','status');
+  status.className='tasks-feedback';status.setAttribute('role','status');
+  if(draft)status.textContent=words('已恢复未保存的修改。','Unsaved edits restored.','未保存の変更を復元しました。','Nicht gespeicherte Änderungen wiederhergestellt.');
   const footer=el('div');footer.className='modal-footer';
-  const cancel=el('button',words('取消','Cancel','キャンセル','Abbrechen'));cancel.type='button';cancel.className='btn-secondary';cancel.onclick=()=>closeModal();
-  const save=el('button',words('保存','Save','保存','Speichern'));save.type='submit';save.className='btn-primary';save.disabled=!adapter.canWrite('/api/products/update')||libraryBusy(adapter.currentProject().library);
+  cancel.type='button';cancel.className='btn-secondary';cancel.onclick=()=>dismiss('cancel');
+  const save=el('button',words('保存','Save','保存','Speichern'));save.type='button';save.className='btn-primary';save.disabled=!adapter.canWrite('/api/products/update')||libraryBusy(adapter.currentProject().library);
   footer.append(cancel,save);form.append(status,footer);
-  form.onsubmit=async event=>{
-   event.preventDefault();
-   if(!adapter.canWrite('/api/products/update')||libraryBusy(adapter.currentProject().library)||save.disabled)return;
+  // Return in a single-line field may finish IME composition. Only Save writes.
+  form.onsubmit=event=>event.preventDefault();
+  save.onclick=async()=>{
+   if(saving||!form.isConnected||identity!==owner(adapter)||!adapter.canWrite('/api/products/update')||libraryBusy(adapter.currentProject().library)||save.disabled)return;
+   clearWarning();
+   if(form.reportValidity?.()===false)return;
    const values=Object.fromEntries(Object.entries(editFields).map(([k,v])=>[k,v.value.trim()]));
    if(!values.name){status.setAttribute('role','alert');status.textContent=words('请填写产品名称。','Enter a product name.','製品名を入力してください。','Produktnamen eingeben.');editFields.name.focus();return}
    if(!safeHttpUrl(values.siteUrl)){status.setAttribute('role','alert');status.textContent=words('请填写完整官网地址。','Enter a complete website URL.','公式サイトの完全な URL を入力してください。','Vollständige Website-URL eingeben.');editFields.siteUrl.focus();return}
-   save.disabled=true;cancel.disabled=true;status.textContent='';status.setAttribute('role','status');
+   saving=true;save.disabled=true;cancel.disabled=true;status.textContent='';status.setAttribute('role','status');
+   for(const input of Object.values(editFields))input.readOnly=true;
    try{
-    await adapter.updateProduct({domain:meta.domain??'',audience:meta.audience??'',...values,expectedVersion:meta.version});
-    if(form.isConnected){closeModal();showToast(t('save_ok'))}
+    await adapter.updateProduct({domain:meta.domain??'',audience:meta.audience??'',...values,expectedVersion:baseline});
+    if(identity===owner(adapter))profileDrafts.delete(adapter);
+    if(form.isConnected&&identity===owner(adapter)){closeModal();showToast(t('save_ok'))}
    }catch(e){
-    if(form.isConnected){status.setAttribute('role','alert');status.textContent=adapter.errorText(e);save.disabled=!adapter.canWrite('/api/products/update')||libraryBusy(adapter.currentProject().library);cancel.disabled=false}
+    if(form.isConnected&&identity===owner(adapter)){
+     saving=false;
+     for(const input of Object.values(editFields))input.readOnly=false;
+     status.setAttribute('role','alert');status.textContent=adapter.errorText(e);
+     save.disabled=!adapter.canWrite('/api/products/update')||libraryBusy(adapter.currentProject().library);cancel.disabled=false;
+    }
    }finally{ctx.onRenderAll()}
   };
   body.append(form);
- });
+ },{initialFocus:()=>editFields.name,hasDraft:dirty,onDismiss:dismiss});
 }
 export function bindAssetsEvents(ctx){document.getElementById('btn-edit-profile')?.addEventListener('click',()=>openEditProfileModal(ctx));document.querySelectorAll('[data-asset-filter]').forEach(button=>button.addEventListener('click',()=>{ctx.adapter.setAssetFilter(button.dataset.assetFilter);ctx.onRenderAll()}));document.getElementById('btn-open-upload').addEventListener('click',()=>openUploadAssetModal(ctx));document.getElementById('btn-nudge-upload').addEventListener('click',()=>openUploadAssetModal(ctx));document.getElementById('btn-assets-go-tasks').addEventListener('click',()=>ctx.onNavigate('tasks'));document.getElementById('btn-version-history').addEventListener('click',()=>showLibraryHistory(ctx))}

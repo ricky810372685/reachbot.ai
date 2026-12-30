@@ -338,6 +338,10 @@ test('实际app刷新保持焦点及单请求，身份失效清空所有页面�
  const globals={document:doc,window:{location,addEventListener:(type,fn)=>windowListeners.set(type,fn)},location,history:{replaceState(){}},localStorage:{getItem:()=>null,setItem(){}},fetch:async()=>{fetchCount++;return answer();}};
  for(const [key,value]of Object.entries(globals))Object.defineProperty(globalThis,key,{configurable:true,writable:true,value});
  try{
+  // Drive the application's real 3 s poll repeatedly while product fields are dirty.
+  // Alternate idle and completed tasks and force a pending library refresh.
+  const timers=new Map();
+  window.setInterval=(fn,ms)=>timers.set(ms,fn);
   const success=answer;
   let attempts=0;
   answer=()=>{if(++attempts===1)throw Error('temporary offline');return success()};
@@ -372,6 +376,36 @@ test('实际app刷新保持焦点及单请求，身份失效清空所有页面�
   }
   const delayed=deferred();answer=()=>delayed.promise;refresh.focus();const pending=refresh.emit('click');location.hash='#tasks';windowListeners.get('hashchange')();const destination=doc.activeElement;assert.notEqual(destination,refresh);delayed.resolve(initialAnswer());await pending;assert.equal(doc.activeElement,destination);answer=initialAnswer;
   location.hash='#inbox';windowListeners.get('hashchange')();
+
+  // Equivalent to a minute of background checks, including a completed task.
+  location.hash='#assets';windowListeners.get('hashchange')();
+  const product={id:'default',name:'Demo',siteUrl:'https://demo.example/',signature:'',version:1};
+  const library={revision:1,assets:[],monitor:{enabled:false},generating:false,collecting:false};
+  answer=()=>response(snapshot({product,productId:'default',library,live:{aiTasks:[]}}));
+  await refresh.emit('click');
+  await get('btn-edit-profile').emit('click');
+  const editForm=get('modal-body').children[0],nameField=editForm.children[0].children[1];
+  assert.equal(doc.activeElement,nameField);
+  nameField.value='未保存的产品名称';nameField.oninput();
+  let prevented=false;
+  windowListeners.get('beforeunload')({preventDefault(){prevented=true;}});
+  assert.equal(prevented,true);
+  for(let index=0;index<20;index++){
+   answer=()=>response({projectId:'current-project',productId:'default',revision:2,campaignRevision:2,
+    generating:false,collecting:false,aiTasks:index%2===0?[{kind:'translate',status:'running'}]:[]});
+   const beforePoll=fetchCount;
+   await timers.get(3000)();
+   assert.equal(fetchCount,beforePoll+1);
+   assert.equal(get('modal-backdrop').hidden,false);
+   assert.equal(get('modal-body').children[0],editForm);
+   assert.equal(doc.activeElement,nameField);
+   assert.equal(nameField.value,'未保存的产品名称');
+   assert.equal(reloadCount,1);
+  }
+  const discard=editForm.children.at(-1).children[0];
+  discard.onclick();discard.onclick();
+  assert.equal(get('modal-backdrop').hidden,true);
+  answer=initialAnswer;await refresh.emit('click');
 
   for(const view of ['tasks','assets','settings']){location.hash='#'+view;windowListeners.get('hashchange')();}
   assert.ok(get('tasks-list').children.length);assert.match(get('product-facts-grid').textContent,new RegExp(secret));assert.match(get('asset-gallery').textContent,new RegExp(secret));

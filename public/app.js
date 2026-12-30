@@ -2,11 +2,11 @@
 import {createWorkbenchAdapter} from './core/adapter.js';
 import {applyLanguageToDom,t,words,languagePreference,setLang} from './core/i18n.js';
 import {installCustomSelectGlobals,syncAllCustomSelects} from './components/custom-select.js';
-import {installModalGlobals,showToast,resetTransientUi,openModal,closeModal} from './components/modal.js';
+import {installModalGlobals,showToast,resetTransientUi,openModal,closeModal,hasModalDraft} from './components/modal.js';
 import {renderTopbar,bindTopbarEvents,closeProjectMenu} from './views/topbar.js';
 import {renderInboxView,bindInboxEvents} from './views/inbox-view.js';
 import {renderMarketProgress,workbenchTaskText,renderTaskOperationState,renderTasksView,bindTasksEvents,hasCandidateDrafts,hasLiveInputDraft} from './views/tasks-view.js';
-import {focusLibraryReview,renderAssetsView,renderLibraryProgress,bindAssetsEvents,hasLibraryDraft,discardLibraryDraft} from './views/assets-view.js';
+import {focusLibraryReview,renderAssetsView,renderLibraryProgress,bindAssetsEvents,hasLibraryDraft,hasProfileDraft,discardLibraryDraft} from './views/assets-view.js';
 import {renderSettingsView,bindSettingsEvents,resetSettingsDraft,hasSettingsDraft} from './views/settings-view.js';
 
 import {renderNextStep} from './components/next-step.js';
@@ -23,9 +23,9 @@ const reloadButton=document.createElement('button');reloadButton.id='reload-page
 document.querySelector('.topbar-right').append(workPill,refreshButton);
 statusActions.append(reloadButton);
 statusBar.append(statusMessage,statusActions);document.querySelector('main').before(statusBar);
+const hasDraft=adapter=>hasSettingsDraft(adapter)||hasCandidateDrafts(adapter)||hasLibraryDraft(adapter)||hasProfileDraft(adapter)||hasLiveInputDraft(adapter);
 const pageReload=createPageReload({
- adapter,
- hasDraft:adapter=>hasSettingsDraft(adapter)||hasCandidateDrafts(adapter)||hasLibraryDraft(adapter)||hasLiveInputDraft(adapter),
+ adapter,hasDraft,
  documentProject:()=>new URL(location.href).searchParams.get('projectId'),
  documentProduct:()=>new URL(location.href).searchParams.get('productId')||'default',
  confirmationOpen:()=>!document.getElementById('modal-backdrop').hidden,
@@ -40,7 +40,6 @@ const pageReload=createPageReload({
   body.append(description,cancelButton,confirmButton);
  })
 });
-const hasDraft=adapter=>hasSettingsDraft(adapter)||hasCandidateDrafts(adapter)||hasLibraryDraft(adapter)||hasLiveInputDraft(adapter);
 const automaticUpdate=createAutomaticUpdate({adapter,hasDraft,
  blocked:()=>!document.getElementById('modal-backdrop').hidden||Boolean(document.activeElement?.matches?.('input, textarea, select, [contenteditable="true"]')),
  reload:()=>window.location.reload(),onChange:()=>renderReadStatus()});
@@ -234,7 +233,7 @@ window.addEventListener('popstate',()=>{onNavigate(location.hash.slice(1));void 
 
 
 for(const event of ['input','change','pointerdown','keydown'])document.addEventListener(event,pageReload.revoke,true);
-window.addEventListener('beforeunload',event=>{if(!pageReload.consumeApproval()&&hasDraft(adapter)){event.preventDefault();event.returnValue='';}});
+window.addEventListener('beforeunload',event=>{if(!pageReload.consumeApproval()&&(hasModalDraft()||hasDraft(adapter))){event.preventDefault();event.returnValue='';}});
 
 // Follow scheduled runs and runs started in another window without replacing a form in use.
 let watchingMarket=false;

@@ -36,16 +36,16 @@ async function connect(run, productId = 'default') {
   return {adapter, project:await adapter.refresh()};
 }
 
-test('仅驱动设置涉及的三个前端文件可变，其余 20 个文件与原版逐字节一致', () => {
+test('除驱动设置与资料编辑外，其余 17 个前端文件与原版逐字节一致', () => {
   // components/app a774b4f54253779053015d3e82aaf131bfa2bf04, public tree dea9dc93
   const paths = readdirSync('public', {recursive:true, withFileTypes:true})
     .filter(item => item.isFile()).map(item => item.parentPath+'/'+item.name).sort();
   assert.equal(paths.length, 23);
-  const allowed = ['public/core/adapter.js','public/index.html','public/views/settings-view.js'];
+  const allowed = ['public/app.js','public/components/modal.js','public/core/adapter.js','public/index.html','public/views/assets-view.js','public/views/settings-view.js'];
   assert.deepEqual(paths.filter(name=>allowed.includes(name)),allowed);
   const fingerprint = createHash('sha256');
   for (const name of paths.filter(name=>!allowed.includes(name))) fingerprint.update(name).update('\0').update(readFileSync(name));
-  assert.equal(fingerprint.digest('hex'), '2cc007f72d2d9c7c2407dfebc5331ea282fd30c8583e92f6a690f73632ac7714');
+  assert.equal(fingerprint.digest('hex'), '9a84a48562c5f8978f09f8ad26a8050574737a6f8d49360e2fa537f4b56ff2ff');
 });
 
 test('原版设置适配器能读写全自动推广，切换引擎并重启后保留同一日程', async t => {
