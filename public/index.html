@@ -1,0 +1,51 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width,initial-scale=1" />
+    <meta name="color-scheme" content="light" />
+    <title>ReachBot 工作台</title>
+    <link rel="icon" href="/icon.svg" type="image/svg+xml" />
+    <link rel="stylesheet" href="/style.css" />
+    <script type="module" src="/app.js"></script>
+  </head>
+  <body>
+    <div id="app">
+      <div class="boot">
+        <span class="brand-mark">r</span>
+        <p>正在打开工作台…</p>
+      </div>
+    </div>
+    <div id="notice" class="notice" role="status" aria-live="polite" hidden></div>
+    <dialog id="add-dialog" aria-labelledby="add-title">
+      <form id="add-form">
+        <button type="button" class="dialog-close" data-action="close-dialog" aria-label="关闭">
+          ×
+        </button>
+        <h2 id="add-title">添加产品</h2>
+        <p class="muted">输入公开官网，我们会整理产品事实，帮你找到适合的媒体。</p>
+        <label for="product-url">产品官网</label
+        ><input
+          id="product-url"
+          name="url"
+          type="url"
+          placeholder="https://your-product.com"
+          required
+          maxlength="2048"
+        /><label for="product-market">目标市场</label
+        ><select id="product-market" name="market">
+          <option value="US">美国 · English</option>
+          <option value="JP">日本 · 日本語</option>
+          <option value="GB">英国 · English</option>
+          <option value="DE">德国 · Deutsch</option>
+          <option value="FR">法国 · Français</option>
+          <option value="CN">中国 · 简体中文</option>
+        </select>
+        <p class="privacy-copy">分析所需的公开资料将发送给所选 AI 引擎。请先核对资料，再用于推广。</p>
+        <button type="submit" class="button primary full">
+          创建产品并分析 <span aria-hidden="true">↗</span></button
+        ><button type="button" class="button ghost full" data-action="demo">先用虚构示例试一试</button>
+      </form>
+    </dialog>
+  </body>
+</html>
