@@ -17,6 +17,9 @@ const failure = (message, code = 'SOURCE_UNAVAILABLE') => Object.assign(new Erro
 function check(signal) {
   if (signal?.aborted) throw signal.reason ?? failure('操作已取消。', 'CANCELLED');
 }
+export function outlet(channel) {
+  return new URL(channel.url).hostname.replace(/^www\./, '');
+}
 export function normalizeUrl(value) {
   let url;
   try {

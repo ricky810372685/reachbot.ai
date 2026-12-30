@@ -59,7 +59,7 @@ function databaseFile(dir) {
       readSync(fd, header, 0, 100, 0) !== 100 ||
       header.toString('ascii', 0, 15) !== 'SQLite format 3' ||
       header.readUInt32BE(68) !== APP_ID ||
-      header.readUInt32BE(60) !== 1
+      ![1, 2].includes(header.readUInt32BE(60))
     )
       unsafe();
   } finally {
@@ -87,6 +87,27 @@ export class Store {
         db.prepare('INSERT INTO config VALUES (?,?)').run(randomUUID(), 'codex');
       }
       this.workspace = db.prepare('SELECT workspace FROM config').get().workspace;
+      if (db.prepare('PRAGMA user_version').get().user_version === 1) {
+        // Migrate in the same exclusive transaction used for app identity and recovery.
+        db.exec(`
+          CREATE TABLE mail_items (
+            id TEXT PRIMARY KEY, mode TEXT NOT NULL, campaign TEXT NOT NULL,
+            address TEXT NOT NULL, outlet TEXT NOT NULL, parent TEXT,
+            status TEXT NOT NULL, body TEXT NOT NULL
+          );
+          CREATE UNIQUE INDEX first_recipient ON mail_items(mode,campaign,address)
+            WHERE parent IS NULL AND status IN ('queued','sending','sent','unknown');
+          CREATE UNIQUE INDEX first_outlet ON mail_items(mode,campaign,outlet)
+            WHERE parent IS NULL AND status IN ('queued','sending','sent','unknown');
+          CREATE UNIQUE INDEX one_followup ON mail_items(mode,parent)
+            WHERE parent IS NOT NULL AND status IN ('queued','sending','sent','unknown');
+          CREATE TABLE mail_blocked(mode TEXT NOT NULL, address TEXT NOT NULL, at TEXT NOT NULL, PRIMARY KEY(mode,address));
+          CREATE TABLE mail_preferences(mode TEXT PRIMARY KEY, daily_limit INTEGER NOT NULL, polling INTEGER NOT NULL);
+          CREATE TABLE simulation_messages(id TEXT PRIMARY KEY, thread TEXT NOT NULL, body TEXT NOT NULL);
+          CREATE INDEX simulated_thread ON simulation_messages(thread);
+          PRAGMA user_version=2;
+        `);
+      }
       for (const row of db
         .prepare("SELECT body FROM jobs WHERE json_extract(body,'$.status') IN ('queued','running')")
         .all()) {

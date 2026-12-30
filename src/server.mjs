@@ -5,6 +5,7 @@ import { pathToFileURL } from 'node:url';
 import { Store } from './store.mjs';
 import { Workbench, PublicError } from './workbench.mjs';
 import { detectEngines } from './engine.mjs';
+import { Operations } from './operations.mjs';
 
 const publicFiles = new Map([
   ['/', ['index.html', 'text/html']],
@@ -27,11 +28,27 @@ async function body(req) {
   }
 }
 
-export async function start({ port = 4318, dir, io, engines } = {}) {
+export async function start({
+  port = 4318,
+  dir,
+  io,
+  engines,
+  clock = Date.now,
+  mailMode = 'simulation',
+  transport,
+  automatic = true,
+} = {}) {
   if (!Number.isInteger(port) || port < 0 || port > 65535) throw new Error('BAD_PORT');
   const token = randomBytes(32).toString('hex');
   const tools = engines ?? (await detectEngines());
-  const app = new Workbench(new Store(dir), tools, io);
+  const app = new Workbench(new Store(dir), tools, { ...io, clock });
+  let operations;
+  try {
+    operations = new Operations({ app, clock, mailMode, transport });
+  } catch (error) {
+    await app.close();
+    throw error;
+  }
   let origin;
   const server = createServer(async (req, res) => {
     const send = (code, obj) => {
@@ -60,6 +77,7 @@ export async function start({ port = 4318, dir, io, engines } = {}) {
         res.writeHead(200, { 'Content-Type': type + '; charset=utf-8' });
         return res.end(bytes);
       }
+      let extra;
       if (req.method === 'POST' && /^\/api\/[a-z]+$/.test(req.url)) {
         if (
           req.headers.origin !== origin ||
@@ -67,10 +85,10 @@ export async function start({ port = 4318, dir, io, engines } = {}) {
           req.headers['content-type']?.split(';')[0].trim() !== 'application/json'
         )
           throw new PublicError('页面已失效，请刷新工作台后重试。', 403);
-        app.dispatch(req.url.slice(5), await body(req));
+        extra = await operations.dispatch(req.url.slice(5), await body(req));
       } else if (req.url !== '/api/state' || req.method !== 'GET')
         throw new PublicError('未找到页面。', 404);
-      send(200, { token, ...app.state() });
+      send(200, { token, ...operations.state(), ...extra });
     } catch (err) {
       if (err instanceof PublicError) send(err.status, { error: err.message });
       else send(500, { error: '暂时无法完成，请刷新后重试。' });
@@ -82,15 +100,20 @@ export async function start({ port = 4318, dir, io, engines } = {}) {
       server.listen(port, '127.0.0.1', resolve);
     });
     origin = 'http://127.0.0.1:' + server.address().port;
+    if (automatic) operations.start();
     return {
       origin,
+      operations,
       app,
       close: async () => {
-        await new Promise((resolve) => server.close(resolve));
+        const closed = new Promise((resolve) => server.close(resolve));
+        await operations.close();
+        await closed;
         await app.close();
       },
     };
   } catch (error) {
+    await operations.close();
     await app.close();
     throw error;
   }
@@ -98,7 +121,10 @@ export async function start({ port = 4318, dir, io, engines } = {}) {
 
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
   try {
-    const instance = await start({ port: Number(process.env.REACHBOT_PORT || '4318') });
+    const instance = await start({
+      port: Number(process.env.REACHBOT_PORT || '4318'),
+      mailMode: process.env.REACHBOT_MAIL_MODE || 'simulation',
+    });
     console.log('ReachBot.ai  ' + instance.origin);
     let closing = false;
     const stop = async () => {

@@ -6,3 +6,10 @@ node_modules/
 *.log
 coverage/
 dist/
+client_secret*.json
+credentials*.json
+token.json
+client.json
+*.pem
+*.p12
+secrets/

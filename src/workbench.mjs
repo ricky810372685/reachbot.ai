@@ -1,4 +1,4 @@
-import { randomUUID } from 'node:crypto';
+import { randomUUID, createHash } from 'node:crypto';
 import { EngineError, execute, validEngine } from './engine.mjs';
 import { collectWebsite, searchNews, normalizeUrl } from './sources.mjs';
 import { prepare, demoSite, demoNews } from './workflow.mjs';
@@ -14,7 +14,7 @@ function requireThat(condition, message = '请检查输入内容。', status) {
 }
 const markets = new Set(['US', 'JP', 'DE', 'GB', 'FR', 'CN']);
 const kinds = new Set(['test', 'brief', 'discover', 'draft', 'review', 'translate']);
-const now = () => new Date().toISOString();
+
 const active = (j) => j && ['queued', 'running'].includes(j.status);
 const currentDraft = (p, channelId) => p.drafts.find((d) => d.channelId === channelId);
 const engineErrors = {
@@ -30,7 +30,7 @@ const engineErrors = {
   unavailable: '引擎未完成请求，请检查登录状态并在设置里测试连接。',
 };
 
-function freshDraft(p, channel, engine, writing) {
+function freshDraft(p, channel, engine, writing, at) {
   const prev = currentDraft(p, channel.id);
   p.drafts.unshift({
     ...writing,
@@ -40,7 +40,7 @@ function freshDraft(p, channel, engine, writing) {
     version: (prev?.version ?? 0) + 1,
     productVersion: p.version,
     engine,
-    at: now(),
+    at,
     review: null,
   });
 }
@@ -67,6 +67,7 @@ export class Workbench {
     this.store = store;
     this.engines = engines;
     this.io = { execute, collectWebsite, searchNews, ...io };
+    this.now = () => new Date(this.io.clock?.() ?? Date.now()).toISOString();
     this.scheduled = new Map();
     this.running = null;
     if (!store.jobs().length && !engines[store.engine].installed) {
@@ -82,7 +83,7 @@ export class Workbench {
       jobs: this.store.jobs(),
     };
   }
-  dispatch(action, args) {
+  dispatch(action, args, onEnqueue) {
     requireThat(!this.closed, '服务正在关闭。', 503);
     requireThat(args && typeof args === 'object' && !Array.isArray(args));
     const db = this.store;
@@ -159,11 +160,17 @@ export class Workbench {
           body.length <= 6500,
         '标题和正文不能为空，标题最多 300 字，正文最多 6500 字。',
       );
-      freshDraft(p, channel, 'manual', {
-        subject: subject.trim().replace(/\s+/g, ' '),
-        body: body.trim(),
-        translation: '',
-      });
+      freshDraft(
+        p,
+        channel,
+        'manual',
+        {
+          subject: subject.trim().replace(/\s+/g, ' '),
+          body: body.trim(),
+          translation: '',
+        },
+        this.now(),
+      );
       db.saveProduct(p);
       return;
     } else requireThat(action === 'run', '未找到操作。', 404);
@@ -187,12 +194,14 @@ export class Workbench {
       draftId: draft?.id ?? null,
       status: 'queued',
       error: '',
-      at: now(),
+      at: this.now(),
+      scheduled: Boolean(onEnqueue),
       model: '',
     };
     db.transaction(() => {
       if (action === 'confirm' || action === 'create') db.saveProduct(p);
       db.saveJob(job);
+      onEnqueue?.(job);
     });
     this.scheduled.set(job.id, {
       key,
@@ -203,6 +212,7 @@ export class Workbench {
       controller: new AbortController(),
     });
     this.pump();
+    return job.id;
   }
   pump() {
     if (this.closed || this.running || !this.scheduled.size) return;
@@ -231,10 +241,20 @@ export class Workbench {
     db.saveJob({ ...job, status: 'running' });
     let stage = 'start';
     try {
-      let site, news;
+      let site, news, sourceVersion;
       if (kind === 'brief') {
         stage = 'site';
         site = product.demo ? demoSite : await this.io.collectWebsite(product.url, { signal });
+        signal.throwIfAborted();
+        sourceVersion = createHash('sha256')
+          .update(JSON.stringify([site.title, site.description, site.text]))
+          .digest('hex');
+        // Re-reading unchanged public content must not invalidate a confirmed campaign every day.
+        if (job.scheduled && product.sourceVersion === sourceVersion) {
+          if (active(db.job(id)) && !this.closed)
+            db.saveJob({ ...job, status: 'done', unchanged: true, finishedAt: this.now() });
+          return;
+        }
       }
       if (kind === 'discover') {
         stage = 'news';
@@ -276,6 +296,7 @@ export class Workbench {
               version: p.version + 1,
               name: value.name,
               brief: value,
+              sourceVersion,
               confirmed: null,
               channels: null,
               note: '',
@@ -285,7 +306,7 @@ export class Workbench {
             Object.assign(p, value);
             break;
           case 'draft':
-            freshDraft(p, channel, engine, value);
+            freshDraft(p, channel, engine, value, this.now());
             break;
           case 'review':
             currentDraft(p, channel.id).review = value;
@@ -295,7 +316,7 @@ export class Workbench {
             break;
         }
         if (p) db.saveProduct(p);
-        db.saveJob({ ...job, status: 'done', model, finishedAt: now() });
+        db.saveJob({ ...job, status: 'done', model, finishedAt: this.now() });
       });
     } catch (error) {
       if (signal.aborted || !active(db.job(id))) return;

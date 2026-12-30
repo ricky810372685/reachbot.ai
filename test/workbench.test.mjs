@@ -253,3 +253,35 @@ test('an installation with just one engine selects it and never invokes an absen
     }
   }
 });
+
+test('scheduled web sync retains confirmed facts for unchanged public data and invalidates them on change', async (t) => {
+  let changed = false,
+    calls = 0;
+  const app = work(t, {
+    collectWebsite: async () => ({
+      title: 'QuietDesk',
+      description: '',
+      text: brief.facts[0].quote + (changed ? ' New version' : ''),
+      url: 'https://example.org/',
+    }),
+    execute: async () => {
+      calls++;
+      return { value: brief };
+    },
+  });
+  app.dispatch('create', { demo: false, market: 'US', url: 'https://example.org/' });
+  const p = (await settle(app)).products[0];
+  p.confirmed = [0];
+  app.store.saveProduct(p);
+  app.dispatch('run', { kind: 'brief', productId: p.id }, () => {});
+  const same = await settle(app);
+  assert.equal(calls, 1);
+  assert.deepEqual(same.products[0].confirmed, [0]);
+  assert.equal(same.products[0].version, p.version);
+  changed = true;
+  app.dispatch('run', { kind: 'brief', productId: p.id }, () => {});
+  const updated = await settle(app);
+  assert.equal(calls, 2);
+  assert.equal(updated.products[0].confirmed, null);
+  assert.equal(updated.products[0].version, p.version + 1);
+});
