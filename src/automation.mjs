@@ -145,6 +145,13 @@ export class PromotionAutomation{
   if(activation!==undefined&&cur.activation!==activation)return false;
   return true;
  }
+ canSendFollowup(){
+  const cur=this.read();
+  // A read-only mailbox session can still refresh all existing threads.
+  if(!cur.stages.sending.enabled)return false;
+  return !cur.enabled||Boolean(cur.stages.replies.enabled&&!cur.pausedReason&&
+    this.canDispatchAutopilot()&&cur.account===this.mail.sender);
+ }
  shouldPollReplies(){
   const cur=this.read();
   if(!cur.enabled)return true; // Manual session controls itself when automation is off.
@@ -180,7 +187,7 @@ export class PromotionAutomation{
    }
   };
  }
- isDraftEligibleForAutopilot(draft,candidate){
+ isDraftEligibleForAutopilot(draft,candidate,exceptJobId=''){
   if(!draft||draft.kind!=='email'||draft.stale||!draft.to||!draft.subject?.trim()||!draft.text?.trim())return false;
   if(draft.review?.checked!==true||!Array.isArray(draft.review.issues)||draft.review.issues.length>0)return false;
   const score=draft.review.editorial?.score;
@@ -197,13 +204,16 @@ export class PromotionAutomation{
   if(suppressedAlias(this.db,candidate.id)||outreachStopped(this.db,candidate.id))return false;
   if(this.db.prepare('SELECT 1 FROM gmail_blocked_recipients WHERE recipient=?').get(draft.to.toLowerCase()))return false;
   if(this.db.prepare('SELECT 1 FROM gmail_deliveries WHERE candidate_id=? OR recipient=?').get(candidate.id,draft.to.toLowerCase()))return false;
-  if(this.db.prepare("SELECT 1 FROM outreach_jobs WHERE candidate_id=? AND status IN ('queued','sending','sent','unknown')").get(candidate.id))return false;
+  if(this.db.prepare("SELECT 1 FROM outreach_jobs WHERE candidate_id=? AND id<>? AND status IN ('queued','sending','sent','unknown')").get(candidate.id,exceptJobId))return false;
   return true;
  }
  scheduleEligible(){
   const cur=this.read();
   if(!this.canDispatchAutopilot()||!this.mail?.sessionEnabled||!this.mail?.sender)return 0;
   if(cur.account&&this.mail.sender.toLowerCase()!==cur.account.toLowerCase())return 0;
+  if(this.db.prepare("SELECT 1 FROM outreach_jobs WHERE mode='autopilot' AND session='autopilot' AND activation=? AND status='queued' AND expires<=?").get(cur.activation,this.clock().toISOString())){
+   this.store.transaction(()=>this.queue.rescheduleAutomaticInTransaction());
+  }
   const liveState=this.live.state();
   const candidates=new Map(liveState.candidates.map(c=>[c.id,c]));
   const recOrder=new Map((liveState.recommendations??[]).map((id,i)=>[id,i]));
@@ -382,15 +392,22 @@ export class PromotionAutomation{
    if(scheduleSending)this.scheduleEligible();
   }
  }
- emergencyStop(){
-  this.store.transaction(()=>{
+ async emergencyStop(){
+  const local=this.store.transaction(()=>{
    this.store.assertProject();
    const cur=this.read();
-   if(!cur.enabled&&!cur.pausedReason)return;
    const next={enabled:false,pausedReason:null,pausedAt:null,account:cur.account,stages:cur.stages};
    this.writeRow(cur.version+1,cur.activation+1,next);
    this.queue?.cancelAutopilotInTransaction?.();
+   this.campaign?.cancelScheduledInTransaction?.({emergency:true});
+   return this.daily?.stopLocalInTransaction?.();
   });
+  this.scheduleError=null;
+  await this.mail.action('stop',{});
+  if(!local){
+   await this.syncDiscoverySchedule(false);
+   await this.syncWebsiteSchedule(false);
+  }
  }
  async update(body){
   validatePatch(body);
@@ -431,6 +448,7 @@ export class PromotionAutomation{
    nextPausedReason=null;nextPausedAt=null;
   }
 
+  const stopAll=body.enabled===false;
   const stoppingSending=!nextEnabled||!nextStages.sending.enabled||(current.account&&nextAccount&&current.account!==nextAccount);
   const dailyLimitChanged=nextStages.sending.dailyLimit!==this.store.config().dailyDeliveries;
   const discoveryChanged=(current.enabled&&current.stages.discovery.enabled)!==(nextEnabled&&nextStages.discovery.enabled)||
@@ -438,7 +456,7 @@ export class PromotionAutomation{
   const websiteChanged=(current.enabled&&current.stages.website.enabled)!==(nextEnabled&&nextStages.website.enabled)||
    (nextEnabled&&nextStages.website.enabled&&current.stages.website.time!==nextStages.website.time);
 
-  this.store.transaction(()=>{
+  const stoppedLocally=this.store.transaction(()=>{
    this.store.assertProject();
    const latest=this.read();
    if(latest.version!==body.expectedVersion)conflict();
@@ -457,22 +475,30 @@ export class PromotionAutomation{
    const nextActivation=stoppingSending?latest.activation+1:latest.activation;
    this.writeRow(latest.version+1,nextActivation,nextBody);
    if(stoppingSending)this.queue?.cancelAutopilotInTransaction?.();
+   else if(nextStages.sending.sendTime!==current.stages.sending.sendTime)this.queue.rescheduleAutomaticInTransaction({all:true});
+   if(stopAll){
+    this.campaign?.cancelScheduledInTransaction?.();
+    return this.daily?.stopLocalInTransaction?.();
+   }
   });
 
   if(!nextEnabled||(!nextStages.sending.enabled&&!nextStages.replies.enabled)){
    await this.mail.action('stop',{});
   }
 
-  // Synchronize per-product MAH daily schedules (discovery & website).
+  // A newer settings update or emergency stop takes precedence while we await the scheduler.
+  if(this.read().version!==current.version+1)return this.state();
   this.scheduleError=null;
-  if(discoveryChanged){
+  if(!stoppedLocally&&(discoveryChanged||stopAll)){
    await this.syncDiscoverySchedule(nextEnabled&&nextStages.discovery.enabled,nextStages.discovery.time);
   }else if(nextEnabled&&nextStages.discovery.enabled&&current.stages.drafting.enabled!==nextStages.drafting.enabled){
    this.campaign?.syncScheduleIntent?.(nextStages.drafting.enabled);
   }
-  if(websiteChanged){
+  if(this.read().version!==current.version+1)return this.state();
+  if(!stoppedLocally&&(websiteChanged||stopAll)){
    await this.syncWebsiteSchedule(nextEnabled&&nextStages.website.enabled);
   }
+  if(this.read().version!==current.version+1)return this.state();
   if(!nextEnabled)this.scheduleError=null;
   if(nextEnabled&&!nextPausedReason){
    if(nextStages.drafting.enabled)this.campaign?.wake?.();
@@ -551,6 +577,7 @@ export class PromotionAutomation{
     if(!this.mail.sessionEnabled){
      try{
       const account=await this.gmail.profile();
+      if(this.read().version!==refreshed.version)return;
       const normalized=account.toLowerCase();
       if(refreshed.account&&normalized!==refreshed.account.toLowerCase()){
        this.pause('gmail_account_changed');

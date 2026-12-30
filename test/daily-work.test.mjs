@@ -38,3 +38,42 @@ test('planning ignores unrelated results, while actual partial and mixed schedul
   assert.equal(outcome.result,expected);
  }
 });
+
+
+test('completed receipt results survive a failed or pending next market plan',async()=>{
+ for(const [statuses,expected] of [[['completed'],'completed'],[['completed','failed'],'partial'],[['partial'],'partial'],[['failed'],'failed']]){
+  for(const nextStatus of ['failed','pending']){
+   let ticks=0;
+   const state={schedule:{time:'10:00',planId:'de'},marketPlan:{status:'ready',items:[]}};
+   const store={assertProject(){},config:()=>({timezone:'UTC'}),db:{prepare:()=>({all:()=>statuses.map(status=>({status}))})}};
+   const live={state:()=>state,tick:async()=>{ticks++;state.marketPlan=ticks===1?{status:'pending',items:[]}:{status:nextStatus,error:nextStatus==='failed'?'NO_NEW_QUERY':'MAH_PENDING',items:[]}}};
+   const outcome=await runDailyWork('discovery',{store,runId:'receipt',valid:()=>true,live});
+   assert.equal(outcome.result,expected);
+   assert.equal(ticks,2);
+   assert.equal(state.marketPlan.status,nextStatus);
+   assert.equal(state.marketPlan.error,nextStatus==='failed'?'NO_NEW_QUERY':'MAH_PENDING');
+  }
+ }
+});
+
+test('an exception while planning the next round preserves only actual receipt searches',async()=>{
+ for(const [statuses,expected] of [[['completed'],'completed'],[['partial'],'partial'],[['failed'],'failed'],[['pending'],'pending'],[[],'failed']]){
+  let ticks=0;
+  const state={schedule:{time:'10:00',planId:'de'},marketPlan:{status:'ready',items:[]}};
+  const store={assertProject(){},config:()=>({timezone:'UTC'}),db:{prepare:()=>({all:()=>statuses.map(status=>({status}))})}};
+  const live={state:()=>state,settings:()=>state,tick:async()=>{ticks++;state.marketPlan={status:'pending',items:[]};if(ticks===2)throw {code:'PLANNER_UNAVAILABLE'}}};
+  const outcome=await runDailyWork('discovery',{store,runId:'receipt',valid:()=>true,live});
+  assert.equal(outcome.result,expected);
+  assert.equal(ticks,2);
+ }
+});
+
+test('pure planning failures stay failed and pending scoring resumes the admitted receipt',async()=>{
+ for(const [statuses,plan,expected] of [[[],{status:'failed',error:'NO_NEW_QUERY',items:[]},'failed'],[[],{status:'pending',retryAt:'future',items:[]},'pending'],[['pending'],{status:'ready',items:[{status:'pending'}]},'pending']]){
+  const calls=[],state={schedule:{time:'10:00',planId:'de'},marketPlan:plan};
+  const store={assertProject(){},db:{prepare:()=>({all:()=>statuses.map(status=>({status}))})}};
+  const outcome=await runDailyWork('discovery',{store,runId:'receipt',resuming:true,valid:()=>true,live:{state:()=>state,tick:async args=>calls.push(args)}});
+  assert.equal(outcome.result,expected);
+  assert.deepEqual(calls,[{resuming:true,resumeScores:plan.status==='ready'}]);
+ }
+});

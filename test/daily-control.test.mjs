@@ -125,3 +125,28 @@ test('only scheduled searches in this receipt affect its result, and retiming pr
  now=new Date('2026-12-16T09:05:00Z');await trigger();
  assert.equal(searches,1);assert.equal(daily.view('discovery').result,'planned');
 });
+
+
+test('the daily receipt reports completed search while preserving next-plan failure and search deduplication',async t=>{
+ const {app,schedules,start}=setup(t),{live,daily}=app;
+ let now=new Date('2026-12-16T08:00:00Z'),searches=0;
+ live.clock=()=>now;
+ live.smart.planner=async()=>[{market:'GB',query:'British product tools',reason:'Product fit'}];
+ live.search=async()=>{searches++;return []};
+ await daily.change('discovery',()=>live.action('schedule',{mode:'manual',markets:['GB'],exclude:[],brief:'',time:'10:00',timeMode:'market',enabled:true,expectedVersion:live.settings().version}));
+ const [id]=schedules.keys();
+ const drain=async()=>{while(daily.jobs.size)await Promise.all([...daily.jobs])};
+ start(id);await daily.receive();await drain();
+ assert.equal(daily.view('discovery').result,'planned');
+ now=new Date('2026-12-16T10:01:00Z');
+ start(id);await daily.receive();await drain();
+ assert.equal(searches,1);
+ assert.equal(app.store.db.prepare('SELECT status FROM news_runs').get().status,'completed');
+ assert.equal(daily.view('discovery').result,'completed');
+ const plan=live.smart.publicClockPlan();
+ assert.equal(plan.status,'failed');assert.equal(plan.error,'NO_NEW_QUERY');
+ await daily.receive();await drain();
+ assert.equal(searches,1);
+ assert.equal(daily.view('discovery').result,'completed');
+ assert.equal(live.smart.publicClockPlan().error,'NO_NEW_QUERY');
+});

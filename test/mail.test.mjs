@@ -220,3 +220,61 @@ test('sync accepts Gmail canonical Message-ID rewrite when gmailId, threadId and
  ];
  await assert.rejects(x.mail.action('poll',{}),{code:'MAIL_SYNC_FAILED'});
 });
+
+
+test('follow-up permission leaves polling and explicit first sends available without reserving a reminder',async t=>{
+ const x=setup(t);let allowed=false;
+ x.mail.canSendFollowup=()=>allowed;
+ await x.mail.action('enable',{});await x.mail.action('send',x.body());
+ x.now('2026-01-15T12:00:00Z');
+ await x.mail.tick();
+ assert.equal(x.mail.state().threads[0].syncStatus,'complete');
+ assert.equal(x.mail.state().threads[0].followupStatus,'waiting');
+ assert.equal(x.store.db.prepare("SELECT count(*) n FROM gmail_delivery_actions WHERE kind='followup'").get().n,0);
+ assert.equal(x.sent.length,1);
+ allowed=true;await x.mail.tick();await x.mail.tick();
+ assert.equal(x.sent.length,2);assert.equal(x.mail.state().threads[0].followupStatus,'sent');
+});
+
+test('reply polling remains active when follow-up permission is disabled',async t=>{
+ const x=setup(t);x.mail.canSendFollowup=()=>false;
+ await x.mail.action('enable',{});await x.mail.action('send',x.body());
+ x.now('2026-01-15T12:00:00Z');
+ x.messages.push({id:'reply',snippet:'Please send a screenshot',internalDate:String(Date.parse('2026-01-15T11:59:00Z'))});
+ await x.mail.tick();
+ assert.equal(x.mail.state().threads[0].replies[0].text,'Please send a screenshot');
+ assert.equal(x.mail.state().threads[0].followupStatus,'stopped');
+ assert.equal(x.sent.length,1);
+});
+
+test('disabling follow-up during its fresh thread read prevents a quota reservation',async t=>{
+ const x=setup(t);let allowed=true;
+ x.mail.canSendFollowup=()=>allowed;
+ await x.mail.action('enable',{});await x.mail.action('send',x.body());
+ x.now('2026-01-15T12:00:00Z');
+ const read=x.gmail.thread;
+ x.gmail.thread=async id=>{allowed=false;return read(id)};
+ await x.mail.followup('candidate');
+ assert.equal(x.sent.length,1);
+ assert.equal(x.mail.state().threads[0].followupStatus,'waiting');
+ assert.equal(x.store.db.prepare("SELECT count(*) n FROM gmail_delivery_actions WHERE kind='followup'").get().n,0);
+});
+
+test('disabling follow-up during sender authorization blocks the transport and cannot replay an unknown result',async t=>{
+ const x=setup(t);let allowed=true,release;
+ x.mail.canSendFollowup=()=>allowed;
+ await x.mail.action('enable',{});await x.mail.action('send',x.body());
+ x.now('2026-01-15T12:00:00Z');
+ x.hold(new Promise(resolve=>release=resolve));
+ const sending=x.mail.followup('candidate');
+ await new Promise(resolve=>setImmediate(resolve));
+ assert.equal(x.mail.state().threads[0].followupStatus,'unknown');
+ allowed=false;release();await sending;
+ assert.equal(x.sent.length,1);
+ assert.equal(x.mail.state().threads[0].followupStatus,'unknown');
+ const reserved=x.mail.get('candidate').followup.id;
+ allowed=true;x.hold(null);await x.mail.tick();await x.mail.tick();
+ assert.equal(x.sent.length,1);
+ assert.equal(x.mail.get('candidate').followup.id,reserved);
+ assert.equal(x.store.db.prepare("SELECT count(*) n FROM gmail_delivery_actions WHERE kind='followup'").get().n,1);
+});

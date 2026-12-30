@@ -147,13 +147,23 @@ export class Campaign {
  autoDraftEnabled(){
   return this.automation?this.automation.canAutoDraft():Boolean(this.profile());
  }
+ cancelScheduledInTransaction({emergency=false}={}){
+  this.db.exec("DELETE FROM campaign_schedule");
+  this.db.prepare('DELETE FROM campaign_sources WHERE plan IS NOT NULL OR ?').run(Number(emergency));
+  // A request already handed to a provider can finish. It must not
+  // restart a cancelled chain or spawn the next review or rewrite.
+  this.db.prepare(`UPDATE campaign_work SET status='failed',revision=revision+1,
+   body=json_set(body,'$.error','推广已停止，请按需重新准备')
+   WHERE status='pending' AND kind IN ('draft','review','rewrite')
+   AND (? OR json_extract(body,'$.scheduled')=1)`).run(Number(emergency));
+ }
  syncScheduleIntent(enabled){
   const schedule=this.drafts.live.settings?.().schedule;
   if(schedule?.enabled&&schedule.planId){
    this.db.prepare('INSERT OR REPLACE INTO campaign_schedule VALUES(1,?)').run(enabled?schedule.planId:'');
   }
  }
- batch({profileId,version},runId,{automatic=false}={}){
+ batch({profileId,version},runId,{automatic=false,scheduled=false}={}){
   const preferences=this.preferences(),profile=this.profile();
   if(!profile||profileId!==profile.id||version!==preferences.version)changed();
   const {candidates,recommendations=[]}=this.drafts.live.state();
@@ -184,7 +194,7 @@ export class Campaign {
     const market=allowed?.get(c.id)??c.market;
     const existing=existingByCandidate.get(c.id);
     const draftVersion=existing?.stale?existing.version:0;
-    this.insert('draft',c.id,{batchId,candidateId:c.id,expectedVersion:c.version,draftVersion,profileId,productVersion,market,autoReview:true});
+    this.insert('draft',c.id,{batchId,scheduled,candidateId:c.id,expectedVersion:c.version,draftVersion,profileId,productVersion,market,autoReview:true});
    }
   };
   if(this.db.isTransaction)save();else this.store.transaction(save);
@@ -210,14 +220,14 @@ export class Campaign {
    if(!['completed','partial'].includes(row.status)||row.plan&&row.plan!==this.plan()||
       this.profile()?.id!==row.profile||this.drafts.product().version!==row.product)return;
    if(this.automation&&!this.automation.canAutoDraft())return;
-   this.batch({profileId:row.profile,version:this.preferences().version},row.run_id,{automatic:true});
+   this.batch({profileId:row.profile,version:this.preferences().version},row.run_id,{automatic:true,scheduled:Boolean(row.plan)});
   });
  }
  enqueueNext(row,result){
   if(row.kind==='draft'&&row.autoReview!==false&&typeof this.drafts.recheck==='function'&&result?.version){
    try{
     this.insert('review',row.candidateId,{
-     batchId:row.batchId,candidateId:row.candidateId,expectedVersion:row.expectedVersion,
+     batchId:row.batchId,scheduled:row.scheduled,candidateId:row.candidateId,expectedVersion:row.expectedVersion,
      draftVersion:result.version,profileId:row.profileId,productVersion:row.productVersion,
      market:row.market,attempt:0,autoRewrite:true
     });
@@ -225,7 +235,7 @@ export class Campaign {
   }else if(row.kind==='review'&&result?.nextRewrite){
    try{
     this.insert('rewrite',row.candidateId,{
-     batchId:row.batchId,candidateId:row.candidateId,expectedVersion:row.expectedVersion,
+     batchId:row.batchId,scheduled:row.scheduled,candidateId:row.candidateId,expectedVersion:row.expectedVersion,
      draftVersion:result.nextRewrite.draftVersion,profileId:row.profileId,productVersion:row.productVersion,
      market:row.market,attempt:1,revisionRequest:result.nextRewrite.revisionRequest
     });
@@ -233,7 +243,7 @@ export class Campaign {
   }else if(row.kind==='rewrite'&&result?.version&&typeof this.drafts.recheck==='function'){
    try{
     this.insert('review',row.candidateId,{
-     batchId:row.batchId,candidateId:row.candidateId,expectedVersion:row.expectedVersion,
+     batchId:row.batchId,scheduled:row.scheduled,candidateId:row.candidateId,expectedVersion:row.expectedVersion,
      draftVersion:result.version,profileId:row.profileId,productVersion:row.productVersion,
      market:row.market,attempt:1,autoRewrite:false
     });
@@ -248,11 +258,10 @@ export class Campaign {
    if(this.active.has(row.id))continue;
    const bucket=workBucket(row.kind);
    if([...this.active.values()].filter(t=>t.bucket===bucket).length>=2)continue;
-   const task=Promise.resolve().then(()=>this.execute(row)).then(result=>{
-    if(result){
-     this.finish(row,'done',result);
-     this.enqueueNext(row,result);
-    }
+   const task=Promise.resolve().then(()=>{
+    if(this.db.prepare("SELECT 1 FROM campaign_work WHERE id=? AND status='pending'").get(row.id))return this.execute(row);
+   }).then(result=>{
+    if(result&&this.finish(row,'done',result))this.enqueueNext(row,result);
     return Boolean(result);
    },error=>{
     if(error.code==='MAH_PENDING'||error.code==='ACTION_BUSY')return false;
@@ -269,8 +278,8 @@ export class Campaign {
  }
  finish(row,status,result){
   this.store.assertProject();
-  this.db.prepare("UPDATE campaign_work SET status=?,body=?,revision=revision+1 WHERE id=? AND status='pending'")
-   .run(status,JSON.stringify({...row,...result}),row.id);
+  return this.db.prepare("UPDATE campaign_work SET status=?,body=?,revision=revision+1 WHERE id=? AND status='pending'")
+   .run(status,JSON.stringify({...row,...result}),row.id).changes;
  }
  async execute(row){
   this.store.assertProject();

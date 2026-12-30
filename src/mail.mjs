@@ -169,10 +169,11 @@ export class Mail{
  async transmit(row,kind,grant=null,activation=this.activation){
   const action=row[kind];
   try{
-   this.store.transaction(()=>{this.store.assertProject();this.assertEnabled();const current=this.get(row.candidateId);if(kind==='followup'&&current.followupStatus!=='unknown')fail('MAIL_DISABLED','跟进已停止。',409);});
+   this.store.transaction(()=>{this.store.assertProject();this.assertEnabled();const current=this.get(row.candidateId);if(kind==='followup'&&this.canSendFollowup&&!this.canSendFollowup())fail('MAIL_DISABLED','自动跟进已暂停。',409);if(kind==='followup'&&current.followupStatus!=='unknown')fail('MAIL_DISABLED','跟进已停止。',409);});
    const receipt=await this.gmail.send({raw:row.raw,expectedAccount:row.account,beforeSend:()=>{
     this.store.transaction(()=>{this.store.assertProject();this.assertEnabled();const latest=this.get(row.candidateId);if(latest.account!==row.account||latest.followupStatus==='blocked'||(kind==='followup'&&latest.followupStatus!=='unknown'))fail('MAIL_DISABLED','发送已停止，请核对记录。',409);
      if(activation!==this.activation)fail('MAIL_DISABLED','发送授权已变化。',409);
+     if(kind==='followup'&&this.canSendFollowup&&!this.canSendFollowup())fail('MAIL_DISABLED','自动跟进已暂停。',409);
      grant?.assertGrant();
      if(kind==='initial')this.assertReviewed(row.candidateId,row.draftVersion);
      const candidate=this.db.prepare('SELECT status,version FROM news_candidates WHERE id=?').get(row.candidateId);
@@ -239,11 +240,13 @@ export class Mail{
   try{await this.polling;}finally{this.polling=null;}
  }
  async followup(id){
+  if(this.canSendFollowup&&!this.canSendFollowup())return;
   let row=this.get(id);if(row.account!==this.sender||row.followupStatus!=='waiting'||row.status!=='sent'||row.replies.length||!row.followupText||!row.reason||+this.clock()<Date.parse(row.followupDueAt))return;
   // Re-read this thread at the point of follow-up, even after a long mailbox scan.
   if(!await this.sync(id))fail('MAIL_SYNC_FAILED','跟进前查收失败。',502);
   row=this.store.transaction(()=>{
    this.store.assertProject();this.assertEnabled();const r=this.get(id);
+   if(this.canSendFollowup&&!this.canSendFollowup())return null;
    if(r.followupStatus!=='waiting'||r.replies.length||r.syncStatus!=='complete'||!r.replyMessageId||!r.lastSyncedAt||+this.clock()-Date.parse(r.lastSyncedAt)>60000)return null;
    const candidate=this.db.prepare('SELECT status FROM news_candidates WHERE id=?').get(id);
    if(!candidate||outreachStopped(this.db,id)||suppressedAlias(this.db,id)||this.db.prepare('SELECT 1 FROM gmail_blocked_recipients WHERE recipient=?').get(r.to.toLowerCase())){r.followupStatus='stopped';this.write(r);return null;}

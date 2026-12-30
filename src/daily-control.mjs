@@ -61,6 +61,20 @@ export class DailyControl{
    this.checked=Date.now();
   }catch{unavailable()}
  }
+ // Local work and the two timers share the product's SQLite transaction.
+ // Only an explicit stop clears independently enabled schedules.
+ stopLocalInTransaction(){
+  if(!this.mah.pauseInTransaction)return false;
+  const {schedule}=this.live.settings();
+  if(schedule.enabled)this.db.prepare('UPDATE news_settings SET schedule=?,version=version+1 WHERE id=1')
+   .run(JSON.stringify({...schedule,enabled:false}));
+  this.db.exec('UPDATE website_monitor SET enabled=0,lease_until=0 WHERE enabled=1');
+  for(const kind of kinds){
+   this.mah.pauseInTransaction(kind);
+   this.db.prepare('DELETE FROM daily_controls WHERE kind=?').run(kind);
+  }
+  return true;
+ }
  async change(kind,apply){
   if(this.mah.busy||this.configuring)fail('ACTION_BUSY','请稍候再更改日程。',409);
   this.configuring=true;

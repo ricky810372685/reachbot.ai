@@ -4,6 +4,9 @@ import {mkdtempSync,rmSync} from 'node:fs';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
 import {createHash} from 'node:crypto';
+import {EventEmitter} from 'node:events';
+import {Readable} from 'node:stream';
+import {createWorkbenchAdapter} from '../public/core/adapter.js';
 import {createApp} from '../src/server.mjs';
 import {inspectSnapshot} from '../src/channel-sources.mjs';
 
@@ -22,7 +25,7 @@ function makeDimensions(scoreEach){
  return Object.fromEntries(['headline','fit','value','specificity','tone'].map(k=>[k,{score:scoreEach,reason:'理由 '+k,suggestion:'建议 '+k}]));
 }
 
-function createFixture(t,{now='2026-12-20T09:59:00Z',account='owner@example.org',candidates=[],generateDraft,dailyControlFail=false}={}){
+function createFixture(t,{now='2026-12-20T09:59:00Z',account='owner@example.org',candidates=[],generateDraft,dailyControlFail=false,localDaily=false}={}){
  const dir=mkdtempSync(join(tmpdir(),'domore-auto-'));
  const dataPath=join(dir,'data.sqlite');
  const state={
@@ -32,6 +35,10 @@ function createFixture(t,{now='2026-12-20T09:59:00Z',account='owner@example.org'
   profileReads:0,
   profileError:null,
   sent:[],
+  messages:[],
+  replyText:null,
+  searches:0,
+  captures:0,
   polled:0,
   approved:true,
   websitePending:false,
@@ -75,11 +82,18 @@ function createFixture(t,{now='2026-12-20T09:59:00Z',account='owner@example.org'
      const parsed=JSON.parse(init.body);
      const mime=Buffer.from(parsed.raw,'base64url').toString('utf8');
      state.sent.push(mime);
-     return new Response(JSON.stringify({id:'msg-'+state.sent.length,threadId:'thr-'+state.sent.length}),{status:200,headers:{'content-type':'application/json'}});
+     const id='msg-'+state.sent.length,threadId=parsed.threadId??'thr-'+state.sent.length;
+     const messageId=mime.match(/^Message-ID: (.+)$/m)?.[1].trim();
+     assert.ok(messageId);
+     state.messages.push({id,threadId,payload:{headers:[{name:'Message-ID',value:messageId}],mimeType:'text/plain',body:{data:Buffer.from('Sent message').toString('base64url')}},internalDate:String(state.now)});
+     return new Response(JSON.stringify({id,threadId}),{status:200,headers:{'content-type':'application/json'}});
     }
     if(href.includes('/gmail/v1/users/me/threads/')){
      state.polled++;
-     return new Response(JSON.stringify({id:'thr-1',messages:[]}),{status:200,headers:{'content-type':'application/json'}});
+     const id=new URL(href).pathname.split('/').at(-1);
+     const messages=state.messages.filter(message=>message.threadId===id).map(({threadId,...message})=>message);
+     if(state.replyText)messages.push({id:'reply-'+id,payload:{mimeType:'text/plain',body:{data:Buffer.from(state.replyText).toString('base64url')}},internalDate:String(state.now)});
+     return new Response(JSON.stringify({id,messages}),{status:200,headers:{'content-type':'application/json'}});
     }
     throw Error('unexpected fetch: '+href);
    }
@@ -87,7 +101,7 @@ function createFixture(t,{now='2026-12-20T09:59:00Z',account='owner@example.org'
   const liveOptions={
    clock,
    planner:({markets})=>markets.map(market=>({market,query:'ReachBot '+market,reason:'Target market'})),
-   search:async()=>candidates.map(c=>({host:c.host,url:c.url,name:c.name,sourceUrl:c.sourceUrl,title:c.title})),
+   search:async()=>{state.searches++;return candidates.map(c=>({host:c.host,url:c.url,name:c.name,sourceUrl:c.sourceUrl,title:c.title}))},
    channelOptions:{
     sites:[],
     community:async()=>[],
@@ -112,7 +126,16 @@ function createFixture(t,{now='2026-12-20T09:59:00Z',account='owner@example.org'
   app=createApp({
    projectId:'auto-test',
    dataPath,
-   mahOptions:{run:mahCli},
+   mahOptions:localDaily?{engine:'codex',now:()=>state.now,execute:async()=>assert.fail('Real engines must not run in automation fixtures')}:{run:mahCli},
+   ...(localDaily?{libraryOptions:{
+    clock,
+    lookup:async()=>[{address:'93.184.215.14',family:4}],
+    request:(_url,_options,callback)=>{
+     const request=new EventEmitter();
+     request.end=()=>{state.captures++;const response=Readable.from([Buffer.from('<body>ReachBot prepares verified editorial outreach.</body>')]);response.statusCode=200;response.headers={'content-type':'text/html'};response.on('close',()=>request.emit('close'));callback(response)};
+     return request;
+    }
+   }}:{}),
    gmailOptions,
    liveOptions,
    mailOptions
@@ -369,7 +392,7 @@ test('autopilot sending persists across restarts, stays passive on GET, sends on
  assert.equal(x.app.queue.list().filter(j=>j.status==='queued'&&j.mode==='autopilot').length,0);
 
  // Emergency stop turns off automation
- x.app.automation.emergencyStop();
+ await x.app.automation.emergencyStop();
  assert.equal(x.app.automation.state().enabled,false);
 });
 
@@ -581,6 +604,19 @@ test('all 5 automation stages chain end-to-end: discovery -> draft/review -> aut
  const pollsBefore=x.state.polled;
  await x.app.tick();
  assert.ok(x.state.polled>pollsBefore);
+ assert.equal(x.app.mail.state().threads[0].syncStatus,'complete');
+ x.state.replyText='Could you send an offline screenshot?';
+ await x.app.tick();
+ const received=x.app.mail.state().threads[0];
+ assert.equal(received.syncStatus,'complete');
+ assert.equal(received.replies[0].text,x.state.replyText);
+ const http=await x.listen();
+ const adapter=createWorkbenchAdapter({storage:null,location:new URL(http.origin+'/?projectId=auto-test#inbox'),fetch:(path,options)=>fetch(http.origin+path,options)});
+ await adapter.refresh();
+ const item=adapter.currentProject().messages.find(message=>message.gmailCandidateId===received.candidateId);
+ assert.equal(item.category,'replies');
+ assert.equal(item.summary,x.state.replyText);
+ assert.equal(x.state.sent.length,1);
 
  // Stage 5 (Website Sync change) pauses new drafting/sending while keeping Stage 4 reply polling active, then profile approval resumes
  x.state.siteVersion=2;
@@ -662,4 +698,168 @@ test('manual Stage 2 batch drafting refreshes stale drafts after profile updates
  assert.equal(x.app.drafts.get(staleCand.id).version,4);
  assert.equal(x.app.drafts.get(staleCand.id).review.checked,true);
  assert.equal(x.app.drafts.get(freshCand.id).version,3);
+});
+
+
+const automationCandidate={host:'timed.example.org',url:'https://timed.example.org',name:'Timed Press',sourceUrl:'https://timed.example.org/a',title:'Timed story',score:90};
+const manualStrategy={mode:'manual',markets:['US'],exclude:[],brief:'',quality:{preference:'auto',types:[]}};
+async function automaticDraft(t){
+ const x=createFixture(t,{now:'2026-12-20T14:00:00Z',candidates:[automationCandidate],localDaily:true});
+ assert.equal(x.app.daily.mah.constructor.name,'LocalDaily');
+ await x.app.campaign.discovery('search',{...manualStrategy,expectedVersion:x.app.live.state().version});
+ await drain(x.app.campaign);
+ await x.app.automation.update({expectedVersion:1,enabled:true,stages:{discovery:{enabled:false},website:{enabled:false},sending:{sendTime:'10:30'}}});
+ assert.equal(x.app.queue.list().filter(job=>job.status==='queued').length,1);
+ return x;
+}
+
+test('emergency stop disables local daily definitions even when repeated or repairing an already-off master',async t=>{
+ const x=createFixture(t,{now:new Date().toISOString(),localDaily:true});
+ assert.equal(x.app.daily.mah.constructor.name,'LocalDaily');
+ await x.app.automation.update({expectedVersion:1,enabled:true});
+ let http=await x.listen();
+ const stopped=async()=>{
+  assert.equal(x.app.automation.state().enabled,false);
+  assert.equal(x.app.mail.sessionEnabled,false);
+  assert.equal(x.app.live.settings().schedule.enabled,false);
+  assert.equal(x.app.library.monitorState().enabled,false);
+  assert.equal(x.app.daily.mah.binding('discovery').enabled,false);
+  assert.equal(x.app.daily.mah.binding('website').enabled,false);
+ };
+ assert.equal((await http.post('/api/stop',{})).status,200);
+ await stopped();
+ assert.equal((await http.post('/api/stop',{})).status,200);
+ await stopped();
+ await x.close();x.open();http=await x.listen();
+ await stopped();
+ x.state.now+=8*86400000;
+ await x.app.tick();
+ assert.equal(x.state.searches,0);
+ assert.equal(x.state.captures,0);
+ assert.equal(x.state.sent.length,0);
+ // Reconstruct a persisted pre-fix state whose master is off but daily definitions remain on.
+ await x.app.automation.syncDiscoverySchedule(true,'10:00');
+ await x.app.automation.syncWebsiteSchedule(true);
+ assert.equal(x.app.automation.state().enabled,false);
+ assert.equal(x.app.daily.mah.binding('discovery').enabled,true);
+ const fixed=await http.post('/api/automation',{expectedVersion:x.app.automation.state().version,enabled:false});
+ assert.equal(fixed.status,200);
+ await stopped();
+ await x.app.automation.update({expectedVersion:x.app.automation.state().version,enabled:true});
+ await x.app.automation.update({expectedVersion:x.app.automation.state().version,enabled:false});
+ await stopped();
+});
+
+test('automatic queue changes its existing send time and recovers one missed window after restart without reviving revoked work',async t=>{
+ const x=await automaticDraft(t);
+ const first=x.app.queue.list()[0],original=x.app.queue.job(first.id);
+ await x.app.automation.update({expectedVersion:x.app.automation.state().version,stages:{sending:{sendTime:'13:00'}}});
+ const moved=x.app.queue.list()[0];
+ assert.equal(moved.id,first.id);
+ assert.equal(moved.due,'2026-12-20T18:00:00.000Z');
+ assert.equal(x.app.queue.job(first.id).digest,original.digest);
+ x.state.now=Date.parse(first.due)+60000;
+ await x.app.tick();
+ assert.equal(x.state.sent.length,0);
+ x.state.now=Date.parse(moved.expires)+60000;
+ await x.close();x.open();
+ await x.app.tick();
+ const recovered=x.app.queue.list().find(job=>job.id===first.id);
+ assert.equal(recovered.status,'queued');
+ assert.equal(recovered.due,'2026-12-21T18:00:00.000Z');
+ assert.equal(x.state.sent.length,0);
+ x.state.now=Date.parse(recovered.due)+60000;
+ await x.app.tick();await x.app.tick();
+ assert.equal(x.state.sent.length,1);
+ assert.equal(x.app.queue.list().find(job=>job.id===first.id).status,'sent');
+ await x.close();x.open();await x.app.tick();
+ assert.equal(x.state.sent.length,1);
+ const y=await automaticDraft(t);
+ const revoked=y.app.queue.list()[0];
+ y.app.queue.revoke({id:revoked.id});
+ y.state.now=Date.parse(revoked.expires)+86400000;
+ await y.app.automation.update({expectedVersion:y.app.automation.state().version,stages:{sending:{sendTime:'16:00'}}});
+ await y.app.tick();
+ assert.equal(y.app.queue.list().filter(job=>job.status==='queued').length,0);
+ assert.equal(y.app.queue.job(revoked.id).session,'revoked');
+ assert.equal(y.state.sent.length,0);
+});
+
+test('turning off automatic sending keeps reply polling but prevents previously authorized follow-ups',async t=>{
+ const x=createFixture(t,{now:'2026-12-20T14:00:00Z',candidates:[automationCandidate],localDaily:true});
+ await x.app.automation.update({expectedVersion:1,enabled:true,stages:{discovery:{enabled:false},drafting:{enabled:false},website:{enabled:false}}});
+ await x.app.campaign.discovery('search',{...manualStrategy,expectedVersion:x.app.live.state().version});
+ const candidate=x.app.live.state().candidates[0];
+ await x.app.mail.action('send',{expectedSender:x.state.account,candidateId:candidate.id,expectedVersion:candidate.version,to:'editor@timed.example.org',subject:'One manual pitch',text:'A fictional pitch.',assetIds:[],followupText:'One previously authorized reminder.',reason:'The fictional editorial instructions permit one reminder.',confirmed:true});
+ assert.equal(x.state.sent.length,1);
+ await x.app.automation.update({expectedVersion:x.app.automation.state().version,stages:{sending:{enabled:false}}});
+ assert.equal(x.app.automation.shouldPollReplies(),true);
+ x.state.now+=14*86400000+60000;
+ await x.app.tick();
+ assert.equal(x.state.sent.length,1);
+ assert.equal(x.app.mail.state().threads[0].syncStatus,'complete');
+ assert.equal(x.app.mail.state().threads[0].followupStatus,'waiting');
+ x.state.replyText='Please send one screenshot.';
+ await x.app.tick();
+ const thread=x.app.mail.state().threads[0];
+ assert.equal(thread.syncStatus,'complete');
+ assert.equal(thread.replies[0].text,x.state.replyText);
+ assert.equal(thread.followupStatus,'stopped');
+ assert.equal(x.state.sent.length,1);
+});
+
+test('changing automatic windows preserves manual timing and uncertain delivery grants',async t=>{
+ const candidates=['manual','automatic','uncertain'].map((name,index)=>({host:name+'.example.org',url:'https://'+name+'.example.org',name,sourceUrl:'https://'+name+'.example.org/a',title:name+' story',score:90-index}));
+ const x=createFixture(t,{now:'2026-12-20T14:00:00Z',candidates,localDaily:true});
+ await x.app.campaign.discovery('search',{...manualStrategy,expectedVersion:x.app.live.state().version});
+ await drain(x.app.campaign);
+ await x.app.automation.update({expectedVersion:1,enabled:true,stages:{discovery:{enabled:false},website:{enabled:false},sending:{sendTime:'10:30',dailyLimit:3}}});
+ const byName=name=>x.app.live.state().candidates.find(candidate=>candidate.name===name);
+ const originalManual=x.app.queue.list().find(job=>job.candidateId===byName('manual').id);
+ x.app.queue.revoke({id:originalManual.id});
+ const manualDraft=x.app.drafts.get(originalManual.candidateId);
+ const [manualId]=await x.app.queue.authorize({mode:'auto',due:'2026-12-20T16:00:00.000Z',confirmed:true,expectedSender:x.state.account,items:[{candidateId:manualDraft.candidateId,version:manualDraft.version}]});
+ const uncertain=x.app.queue.list().find(job=>job.candidateId===byName('uncertain').id);
+ x.app.store.db.prepare("UPDATE outreach_jobs SET status='unknown' WHERE id=?").run(uncertain.id);
+ const manual=x.app.queue.job(manualId),unconfirmed=x.app.queue.job(uncertain.id);
+ await x.app.automation.update({expectedVersion:x.app.automation.state().version,stages:{sending:{sendTime:'13:00'}}});
+ assert.deepEqual(x.app.queue.job(manualId),manual);
+ assert.deepEqual(x.app.queue.job(uncertain.id),unconfirmed);
+ const automatic=x.app.queue.list().find(job=>job.candidateId===byName('automatic').id);
+ x.state.now=Date.parse(automatic.expires)+60000;
+ await x.app.tick();
+ assert.deepEqual(x.app.queue.job(manualId),manual);
+ assert.deepEqual(x.app.queue.job(uncertain.id),unconfirmed);
+ const recovered=x.app.queue.list().filter(job=>job.mode==='autopilot'&&job.status==='queued');
+ assert.equal(recovered.length,1);
+ assert.equal(recovered[0].id,automatic.id);
+ assert.equal(recovered[0].due,'2026-12-21T18:00:00.000Z');
+ assert.equal(x.state.sent.length,0);
+});
+
+test('a manual delivery consuming the quota keeps an automatic grant recoverable for the next window',async t=>{
+ const candidates=['first','second'].map((name,index)=>({host:name+'.example.org',url:'https://'+name+'.example.org',name,sourceUrl:'https://'+name+'.example.org/a',title:name+' story',score:90-index}));
+ const x=createFixture(t,{now:'2026-12-20T14:00:00Z',candidates,localDaily:true});
+ await x.app.campaign.discovery('search',{...manualStrategy,expectedVersion:x.app.live.state().version});
+ await drain(x.app.campaign);
+ await x.app.automation.update({expectedVersion:1,enabled:true,stages:{discovery:{enabled:false},website:{enabled:false},sending:{sendTime:'10:30',dailyLimit:1}}});
+ const queued=x.app.queue.list()[0];
+ const manual=x.app.drafts.list().find(draft=>draft.candidateId!==queued.candidateId);
+ await x.app.mail.action('send',{expectedSender:x.state.account,candidateId:manual.candidateId,expectedVersion:manual.candidateVersion,draftVersion:manual.version,to:manual.to,subject:manual.subject,text:manual.text,assetIds:[],followupText:'',reason:'',confirmed:true});
+ assert.equal(x.app.mail.state().daily.remaining,0);
+ x.state.now=Date.parse(queued.due)+60000;
+ await x.app.tick();
+ assert.equal(x.state.sent.length,1);
+ assert.equal(x.app.queue.job(queued.id).status,'queued');
+ x.state.now=Date.parse(queued.expires)+60000;
+ await x.app.tick();
+ const recovered=x.app.queue.list().find(job=>job.id===queued.id);
+ assert.equal(recovered.status,'queued');
+ assert.equal(recovered.due,'2026-12-21T15:30:00.000Z');
+ assert.equal(x.state.sent.length,1);
+ x.state.now=Date.parse(recovered.due)+60000;
+ await x.app.tick();await x.app.tick();
+ assert.equal(x.state.sent.length,2);
+ assert.equal(x.app.queue.list().find(job=>job.id===queued.id).status,'sent');
+ assert.equal(x.app.mail.state().daily.used,1);
 });

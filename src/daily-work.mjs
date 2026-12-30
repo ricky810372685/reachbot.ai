@@ -52,11 +52,18 @@ export async function runDailyWork(kind,{store,runId,library,briefs,live,campaig
   if(plan?.status==='pending'&&!plan.retryAt)await live.tick();
   if(!valid())return {result:'failed'};
   campaign?.wake();
-  const state=live.state();
+  const state=live.state(),result=discoveryResult(store,runId,state);
+  // This receipt owns the searches above. The next plan has its own status.
+  if(!['planned','pending'].includes(result))return {result,next:nextDiscovery(live)};
   if(state.marketPlan?.status==='pending')return {result:'pending'};
   if(state.marketPlan?.items?.some(i=>i.status==='pending')){
    return {result:'pending',next:state.marketPlan.items.some(i=>i.status!=='pending'&&i.nextAt)?nextDiscovery(live):null};
   }
-  return {result:state.marketPlan?.status==='failed'?'failed':discoveryResult(store,runId,state),next:nextDiscovery(live)};
- }catch(error){return {result:error?.code==='MAH_PENDING'||error?.code==='ACTION_BUSY'?'pending':'failed',next:{time:live.settings().schedule.time,zone:store.config().timezone}};}
+  return {result:result==='pending'?'pending':state.marketPlan?.status==='failed'?'failed':'planned',next:nextDiscovery(live)};
+ }catch(error){
+  if(!valid())return {result:'failed'};
+  // A later planning exception cannot erase already persisted query results.
+  const result=discoveryResult(store,runId,live.state());
+  return {result:result==='planned'?(error?.code==='MAH_PENDING'||error?.code==='ACTION_BUSY'?'pending':'failed'):result,next:{time:live.settings().schedule.time,zone:store.config().timezone}};
+ }
 }

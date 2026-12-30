@@ -12,6 +12,13 @@ const exact=(o,keys)=>o&&typeof o==='object'&&!Array.isArray(o)&&Object.keys(o).
 const digest=d=>createHash('sha256').update(JSON.stringify([d.candidateId,d.candidateVersion,d.version,d.to,d.subject,d.text])).digest('hex');
 const active=status=>status==='queued'||status==='sending';
 
+function automaticWindow(now,sendTime,draft,candidate){
+ const zone=marketZone(draft.market??candidate.market,candidate);
+ if(!zone)return null;
+ const due=nextMarketTime(now,sendTime,zone);
+ return {due,expires:new Date(Date.parse(due)+2*hour).toISOString()};
+}
+
 export class OutreachQueue{
  constructor({store,mail,drafts,live,reviewMode=()=>'smart',automation=null}){
   this.store=store;this.db=store.db;this.mail=mail;this.drafts=drafts;this.live=live;this.reviewMode=reviewMode;this.automation=automation;
@@ -78,14 +85,39 @@ export class OutreachQueue{
   }
   return d;
  }
+ // Keep the original grant and digest. Recover missed windows only at a future
+ // market time, never by firing a late delivery as soon as the machine wakes.
+ rescheduleAutomaticInTransaction({all=false}={}){
+  this.store.assertProject();
+  const cur=this.automation.read(),now=this.clock();
+  if(!this.automation.canDispatchAutopilot(cur.activation))return;
+  const jobs=this.db.prepare(`SELECT * FROM outreach_jobs
+   WHERE mode='autopilot' AND session='autopilot' AND activation=? AND status='queued'
+    AND (? OR expires<=?) ORDER BY due,rowid`).all(cur.activation,Number(all),now.toISOString());
+  if(!jobs.length)return;
+  const {candidates,recommendations}=this.live.state();
+  const byId=new Map(candidates.map(c=>[c.id,c]));
+  const move=this.db.prepare("UPDATE outreach_jobs SET due=?,expires=? WHERE id=? AND status='queued'");
+  const block=this.db.prepare("UPDATE outreach_jobs SET status='blocked' WHERE id=? AND status='queued'");
+  for(const job of jobs){
+   const draft=this.drafts.get(job.candidate_id),candidate=byId.get(job.candidate_id);
+   if(job.sender!==cur.account||draft?.version!==job.version||digest(draft)!==job.digest||
+      !this.automation.isDraftEligibleForAutopilot(draft,candidate,job.id)||
+      (candidate.quality?.score!=null&&!recommendations?.includes(candidate.id))){
+    block.run(job.id);
+    continue;
+   }
+   const window=automaticWindow(now,cur.stages.sending.sendTime,draft,candidate);
+   if(window)move.run(window.due,window.expires,job.id);
+   else block.run(job.id);
+  }
+ }
  enqueueAutomatic(draft,candidate,{sendTime='10:00',sender,activation}){
   if(!draft||!candidate||!sender)return null;
   const now=this.clock(),at=now.toISOString(),cfg=this.store.config();
-  const market=draft.market??candidate.market,zone=market?marketZone(market,candidate):null;
-  if(!zone)return null;
-  let due;
-  try{due=nextMarketTime(now,sendTime,zone)}catch{return null}
-  const expires=new Date(Date.parse(due)+2*hour).toISOString();
+  const window=automaticWindow(now,sendTime,draft,candidate);
+  if(!window)return null;
+  const {due,expires}=window;
   return this.store.transaction(()=>{
    this.store.assertProject();
    if(!this.automation?.canDispatchAutopilot(activation))return null;
@@ -179,8 +211,10 @@ export class OutreachQueue{
   if(!this.mail.sessionEnabled)return;
   const work=async()=>{
    for(;;){
-    const now=this.clock().toISOString();
-    const autoActivation=this.automation?.canDispatchAutopilot()?this.automation.read().activation:-1;
+    const instant=this.clock(),now=instant.toISOString(),cfg=this.store.config();
+    // Manual deliveries can consume the remaining quota after an automatic job was scheduled.
+    const autoActivation=this.automation?.canDispatchAutopilot()&&deliveryUsage(this.store,localDay(instant,cfg.timezone))<cfg.dailyDeliveries
+     ?this.automation.read().activation:-1;
     const row=this.db.prepare(`SELECT id FROM outreach_jobs
      WHERE status='queued' AND due<=? AND expires>?
       AND ((session=? AND activation=?) OR (mode='autopilot' AND activation=?))

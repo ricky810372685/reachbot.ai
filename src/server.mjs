@@ -102,6 +102,7 @@ export function createApp({dataPath,projectId,projectRoot=fileURLToPath(new URL(
  campaign.automation=automation;
  queue.automation=automation;
  mail.shouldPoll=()=>automation.shouldPollReplies();
+ mail.canSendFollowup=()=>automation.canSendFollowup();
  mail.onCircuitBreak=reason=>{
   if(reason==='gmail_disconnected')void automation.onGmailDisconnected().catch(()=>{});
   else automation.pause(reason);
@@ -420,7 +421,7 @@ export function createApp({dataPath,projectId,projectRoot=fileURLToPath(new URL(
    }
    if(req.url==='/api/materials/import'){if(!canImportSnapshot())fail('MATERIALS_UNAVAILABLE','此产品尚未提供已核对的官网资料。',409);if(!body||Object.keys(body).length!==1||!Object.hasOwn(body,'parentVersion')||(body.parentVersion!==null&&(!Number.isSafeInteger(body.parentVersion)||body.parentVersion<1)))fail('BODY_INVALID','请刷新资料页后重新导入。');const snapshot=JSON.parse(readFileSync(new URL('./official-snapshot.json',import.meta.url),'utf8'));return json(200,{materials:store.importMaterials(snapshot,body.parentVersion)});}
    if(req.url==='/api/enable')fail('FORMAL_DISABLED','正式发送尚未开放。',403);
-   if(req.url==='/api/stop'){if(!body||typeof body!=='object'||Array.isArray(body)||Object.keys(body).length)fail('BODY_INVALID','停止操作无需附加配置。');automation.emergencyStop();await mail.action('stop',{});submission.setControlledEnabled(false);return json(200,{formalEnabled:false,submission:submission.view()})}
+   if(req.url==='/api/stop'){if(!body||typeof body!=='object'||Array.isArray(body)||Object.keys(body).length)fail('BODY_INVALID','停止操作无需附加配置。');await automation.emergencyStop();submission.setControlledEnabled(false);return json(200,{formalEnabled:false,submission:submission.view()})}
    if(!body||typeof body!=='object'||Array.isArray(body)||Object.keys(body).sort().join(' ')!=='config expectedVersion'||!Number.isSafeInteger(body.expectedVersion)||body.expectedVersion<1)fail('BODY_INVALID','请提交配置及其已读取的保存版本。');
    const saved=store.saveConfigState(body.config,body.expectedVersion);
    return json(200,{...saved,formalEnabled:mail.state().enabled,schedule:schedulePreview(saved.config)});

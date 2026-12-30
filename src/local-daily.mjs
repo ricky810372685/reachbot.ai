@@ -46,6 +46,15 @@ export class LocalDaily{
  save(kind,binding){this.store.assertProject();this.store.db.prepare('INSERT OR REPLACE INTO mah_daily VALUES(?,?)').run(kind,JSON.stringify(binding));}
  snapshot(binding){return binding?{status:binding.enabled?'active':'paused',nextAt:binding.enabled?binding.nextAt:null,lastAt:binding.lastRun?.scheduledFor??null,lastStatus:binding.lastRun?'completed':null}:{status:'off',nextAt:null,lastAt:null,lastStatus:null};}
  view(kind){if(this.pendingKinds.has(kind))return {...this.snapshot(this.binding(kind)),status:'syncing'};return this.cache.get(kind)??this.snapshot(this.binding(kind));}
+ // An explicit stop must also invalidate a due receipt. Unlike a retime,
+ // it never admits a missed occurrence before disabling the binding.
+ pauseInTransaction(kind){
+  const current=this.binding(kind);
+  if(current?.enabled&&current.local===true){
+   this.save(kind,{...current,enabled:false,revision:current.revision+1,nextAt:null,lastRun:null});
+  }
+  this.cache.delete(kind);
+ }
  async configure(kind,{enabled,time,zone,automatic=false}){
   if(!kinds.has(kind)||typeof enabled!=='boolean'||typeof time!=='string'||!/^([01]\d|2[0-3]):[0-5]\d$/.test(time)||typeof zone!=='string'||!zone)invalid();
   try{zone=new Intl.DateTimeFormat('en',{timeZone:zone}).resolvedOptions().timeZone;}catch{invalid();}

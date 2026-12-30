@@ -21,6 +21,46 @@ function fixture(t,generateTranslation=async(_prompt,data)=>({content:data.targe
  t.after(async()=>{await app.close();rmSync(dir,{recursive:true,force:true})});
  return {app:open(),open,options};
 }
+test('emergency stop cancels queued work and a late draft cannot launch a review after restart',async t=>{
+ const {app,open}=fixture(t);
+ const {campaign}=app;
+ const started=Promise.withResolvers(),late=Promise.withResolvers();
+ const calls=[];
+ campaign.execute=async row=>{
+  calls.push(row.candidateId);
+  started.resolve();
+  return late.promise;
+ };
+ campaign.insert('draft','active',{candidateId:'active',scheduled:true});
+ campaign.wake();
+ await started.promise;
+ campaign.insert('draft','queued',{candidateId:'queued',scheduled:true});
+ campaign.wake();
+ const stopping=app.automation.emergencyStop();
+ late.resolve({version:1});
+ await stopping;
+ await drain(campaign);
+ assert.deepEqual(calls,['active']);
+ const stopped=campaign.rows();
+ assert.equal(stopped.length,2);
+ assert.ok(stopped.every(r=>r.kind==='draft'&&r.status==='failed'&&r.error.includes('停止')));
+ await app.close();
+ const reopened=open();
+ reopened.campaign.wake();
+ await drain(reopened.campaign);
+ assert.deepEqual(reopened.campaign.rows(),stopped);
+});
+
+test('master off invalidates scheduled review and rewrite work but leaves manual drafts intact',async t=>{
+ const {app}=fixture(t);
+ const {campaign}=app;
+ campaign.insert('draft','manual',{candidateId:'manual'});
+ campaign.enqueueNext({kind:'draft',candidateId:'timed',scheduled:true},{version:1});
+ campaign.enqueueNext({kind:'review',candidateId:'revising',scheduled:true},{nextRewrite:{draftVersion:2,revisionRequest:'More detail'}});
+ await app.automation.update({expectedVersion:app.automation.state().version,enabled:false});
+ assert.deepEqual(campaign.rows().map(r=>[r.kind,r.status]),[['rewrite','failed'],['review','failed'],['draft','pending']]);
+});
+
 test('review preferences persist independently and reject removed style inputs',async t=>{
  const {app}=fixture(t);
  app.campaign.action('preferences',{version:0,mode:'individual'});
