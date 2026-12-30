@@ -1,397 +1,222 @@
-import { test } from 'node:test';
+import test from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync, rmSync, chmodSync } from 'node:fs';
-import { tmpdir } from 'node:os';
-import { join } from 'node:path';
-import { DatabaseSync } from 'node:sqlite';
-import { Store } from '../src/store.mjs';
-import { MailService } from '../src/mail.mjs';
-import { SimulatedMailbox } from '../src/simulation.mjs';
+import {mkdtempSync,rmSync} from 'node:fs';
+import {tmpdir} from 'node:os';
+import {join} from 'node:path';
+import {Store} from '../src/store.mjs';
+import {Mail,initMail,messageMime} from '../src/mail.mjs';
 
-const day = 86400000;
-function temporary(t) {
-  const dir = mkdtempSync(join(tmpdir(), 'reachbot-mail-'));
-  t.after(() => rmSync(dir, { recursive: true, force: true }));
-  return dir;
-}
-const product = (id = 'p', site = 'https://quietdesk.example/') => ({
-  id,
-  name: 'QuietDesk',
-  url: site,
-  demo: true,
-  market: 'US',
-  confirmed: [0],
-  version: 1,
-  drafts: [
-    {
-      id: 'd',
-      channelId: 'c',
-      channel: { name: 'Example Journal', url: 'https://news.example/', id: 'c' },
-      version: 1,
-      productVersion: 1,
-      subject: 'An introduction',
-      body: 'This is only a simulated message.',
-      review: { issues: [], summary: 'Review complete' },
-    },
-  ],
-});
-const address = 'author@journal.example';
-function setup(t, options = {}) {
-  const dir = temporary(t),
-    store = new Store(dir);
-  let now = Date.parse('2026-04-10T10:00:00Z');
-  const clock = () => now;
-  const advance = (delta) => {
-    now += delta;
-  };
-  const transport = new SimulatedMailbox({ store, clock });
-  const mail = new MailService({ store, clock, transport, ...options });
-  const identity = { mode: mail.mode, account: transport.state().account, confirmed: true };
-  const enable = () => mail.dispatch({ op: 'enable', ...identity });
-  const approve = (extra = {}) =>
-    mail.dispatch({ op: 'approve', ...identity, to: address, productId: 'p', draftId: 'd', ...extra });
-  const follow = (id, extra = {}) =>
-    mail.dispatch({ op: 'follow', ...identity, id, body: 'One short update', ...extra });
-  const first = () => mail.state().items[0];
-  const sent = async () => {
-    await enable();
-    await approve();
-    await mail.tick();
-    assert.equal(first().status, 'sent');
-    return first();
-  };
-  store.saveProduct(product());
-  t.after(async () => {
-    if (!mail.closed) await mail.close();
-    if (store.db.isOpen) store.close();
-  });
-  return { dir, store, clock, advance, transport, mail, identity, enable, approve, follow, first, sent };
+const DAY=86400000;
+function setup(t){
+ const directory=mkdtempSync(join(tmpdir(),'reach-mail-'));
+ const store=new Store(join(directory,'state.sqlite'),{projectId:'mail-product'});
+ initMail(store.db);
+ let now=new Date('2026-01-01T12:00:00Z'),account='owner@example.org',failure=false,wrongThread=false,authorized=true,hold=null;
+ const messages=[],sent=[];
+ const gmail={state:()=>({connected:authorized}),profile:async()=>account,send:async input=>{
+  if(hold)await hold;
+  if(input.expectedAccount!==account)throw Error('account');
+  input.beforeSend?.();
+  const mime=Buffer.from(input.raw,'base64url').toString();
+  const messageId=mime.match(/^Message-ID: (.+)$/m)[1].trim(),id='mail-'+(messages.length+1),threadId='thread-1';
+  sent.push({...input,mime});messages.push({id,payload:{headers:[{name:'Message-ID',value:messageId}],mimeType:'text/plain',body:{data:Buffer.from('Sent text').toString('base64url')}},internalDate:String(+now)});
+  if(failure)throw Error('lost response');
+  return {id,threadId};
+ },thread:async id=>({id:wrongThread?'other':id,messages:structuredClone(messages)}),find:async messageId=>messages.filter(m=>m.payload.headers[0].value===messageId).map(m=>({id:m.id,threadId:'thread-1'}))};
+ const library={file:id=>{if(id!=='image')throw Error('missing');return {id,name:'picture.png',type:'image/png',bytes:Buffer.from('image')}}};
+ const mail=new Mail(store,gmail,library,{clock:()=>now});
+ const candidate=(id='candidate')=>store.db.prepare("INSERT INTO news_candidates VALUES(?,?,'Publication','https://example.org','https://example.org/article','Article','apps','GB',?,'shortlisted','','',1)").run(id,id+'.example',now.toISOString());
+ candidate();
+ const body=(extras={})=>({expectedSender:'owner@example.org',candidateId:'candidate',expectedVersion:1,to:'editor@example.org',subject:'Product news',text:'A pitch',assetIds:[],followupText:'One follow-up',reason:'Editor allows one reminder per contact instructions',confirmed:true,...extras});
+ t.after(()=>{store.close();rmSync(directory,{recursive:true,force:true})});
+ return {store,mail,gmail,messages,sent,body,candidate,now:value=>{now=new Date(value)},account:value=>{account=value},failure:value=>{failure=value},threadFailure:value=>{wrongThread=value},authorization:value=>{authorized=value},hold:value=>{hold=value}};
 }
 
-test('approval binds mode, authenticated account and an eligible reviewed draft; default is disabled', async (t) => {
-  const { mail, approve, enable, store, first } = setup(t);
-  await assert.rejects(approve());
-  await enable();
-  for (const extra of [
-    { mode: 'gmail' },
-    { confirmed: false },
-    { account: 'different@sample.example' },
-    { to: 'a@b.example\nBcc: x@c.example' },
-    { to: 'one@example.com,two@example.com' },
-    { sendAt: 'yesterday' },
-    { sendAt: null },
-    { sendAt: 0 },
-    { sendAt: false },
-    { sendAt: '2029-02-31T08:00:00.000Z' },
-    { sendAt: '2029-01-01' },
-    { draftId: 'outdated' },
-  ])
-    await assert.rejects(approve(extra));
-  const bad = product();
-  bad.drafts[0].review = { issues: ['Missing evidence'] };
-  store.saveProduct(bad);
-  await assert.rejects(approve());
-  assert.equal(first(), undefined);
-  assert.equal(mail.state().used, 0);
-});
-test('queued approvals are bound to the draft, stop cancels the rest and restart never drains them', async (t) => {
-  const { mail, approve, enable, store, clock, advance, first, transport } = setup(t);
-  await enable();
-  const scheduled = { sendAt: new Date(clock() + 60000).toISOString() };
-  await approve(scheduled);
-  const edited = product();
-  edited.drafts[0].body = 'changed after approval';
-  store.saveProduct(edited);
-  await mail.tick();
-  assert.equal(first().status, 'blocked');
-  await approve(scheduled);
-  await mail.dispatch({ op: 'stop' });
-  assert.equal(first().status, 'cancelled');
-  await enable();
-  await approve(scheduled);
-  await mail.close();
-  advance(120000);
-  const restarted = new MailService({ store, clock, transport });
-  assert.equal(restarted.enabled, false);
-  assert.equal(restarted.state().items[0].status, 'missed');
-  assert.equal(restarted.used(), 0);
-  await restarted.close();
-});
-test('unique recipient and outlet survive new article IDs and alternate email spellings', async (t) => {
-  const { approve, enable, store, mail } = setup(t);
-  await enable();
-  await approve({ to: 'F.irst+one@gmail.com' });
-  await mail.tick();
-  await assert.rejects(approve({ to: 'different@elsewhere.example' }));
-  const p = product();
-  p.drafts[0].channel.url = 'https://another.example/';
-  p.drafts[0].channelId = 'other';
-  store.saveProduct(p);
-  await assert.rejects(approve({ to: 'first@googlemail.com' }));
-  assert.equal(mail.items().length, 1);
-});
-test('product URL aliases share a campaign while distinct product paths stay independent', async (t) => {
-  const { mail, store, sent, approve } = setup(t);
-  await sent();
-  store.saveProduct(product('alias', 'http://www.quietdesk.example/'));
-  await assert.rejects(approve({ productId: 'alias' }), /同一产品/);
-  store.saveProduct(product('other', 'https://quietdesk.example/other'));
-  await approve({ productId: 'other' });
-  await mail.tick();
-  assert.equal(mail.used(), 2);
+test('MIME encodes text, unicode subject and attachments while rejecting header injection',()=>{
+ const value=Buffer.from(messageMime({from:'owner@example.org',to:'editor@example.org',subject:'製品',text:'Body',messageId:'<id@example.org>',assets:[{type:'image/png',name:'图.png',bytes:Buffer.from('png')}]}),'base64url').toString();
+ assert.match(value,/multipart\/mixed/);assert.match(value,/filename\*=UTF-8''/);assert.equal(Buffer.from(value.match(/Subject: =\?UTF-8\?B\?([^?]+)/)[1],'base64').toString(),'製品');assert.throws(()=>messageMime({from:'owner@example.org',to:'editor@example.org\r\nBcc: bad@example.org',subject:'hello',text:'body',messageId:'<id@example.org>'}));
 });
 
-test('a pending reconnect or authorization never grants permission via a stale enable action', async (t) => {
-  const { mail, transport, enable, approve } = setup(t);
-  await enable();
-  const gate = Promise.withResolvers();
-  transport.connect = async () => gate.promise;
-  const active = mail.dispatch({ op: 'connect' });
-  await assert.rejects(enable());
-  await assert.rejects(approve());
-  gate.resolve('');
-  await active;
-  assert.equal(mail.enabled, false);
-  assert.equal(mail.items().length, 0);
+test('initial send persists once, attachments snapshot and manual opt-out are isolated',async t=>{
+ const x=setup(t);await x.mail.action('enable',{});
+ await x.mail.action('send',x.body({assetIds:['image']}));
+ assert.equal(x.mail.state().threads[0].status,'sent');assert.equal(x.sent.length,1);assert.match(x.sent[0].mime,/image\/png/);
+ await assert.rejects(x.mail.action('send',x.body()),{code:'MAIL_DUPLICATE'});
+ await x.mail.action('block',{candidateId:'candidate'});
+ x.candidate('another');await assert.rejects(x.mail.action('send',x.body({candidateId:'another'})),{code:'MAIL_DUPLICATE'});
+ assert.equal(x.mail.state().threads[0].followupStatus,'blocked');
 });
 
-test('quota counts unknown as attempted and resets only on a new local day', async (t) => {
-  const { mail, transport, approve, enable, store, advance, first } = setup(t);
-  await enable();
-  await mail.dispatch({ op: 'settings', dailyLimit: 1, polling: false });
-  const send = transport.send.bind(transport);
-  transport.send = async (x) => {
-    x.beforeSend();
-    throw Error('lost response');
-  };
-  await approve();
-  await mail.tick();
-  assert.equal(first().status, 'unknown');
-  const unknown = first().id;
-  await assert.rejects(mail.dispatch({ op: 'reconcile', id: unknown }));
-  await assert.rejects(approve());
-  transport.send = send;
-  store.saveProduct(product('p2', 'https://two.example/'));
-  await approve({ productId: 'p2' });
-  await mail.tick();
-  assert.equal(first().status, 'blocked');
-  advance(day);
-  await approve({ productId: 'p2' });
-  await mail.tick();
-  assert.equal(first().status, 'sent');
-  assert.equal(mail.get(unknown).status, 'unknown');
+test('one follow-up is sent on day fourteen in the exact thread and never duplicated',async t=>{
+ const x=setup(t);await x.mail.action('enable',{});await x.mail.action('send',x.body());
+ x.now('2026-01-15T11:59:59Z');await x.mail.tick();assert.equal(x.sent.length,1);
+ x.now('2026-01-15T12:00:00Z');await x.mail.tick();assert.equal(x.sent.length,2);assert.equal(x.sent[1].threadId,'thread-1');assert.match(x.sent[1].mime,/In-Reply-To: <.+@reachbot.local>/);
+ await x.mail.tick();assert.equal(x.sent.length,2);assert.equal(x.mail.state().threads[0].followupStatus,'sent');
 });
-test('a lost response is reconciled against the original message without resubmission', async (t) => {
-  const { mail, transport, approve, enable, first } = setup(t);
-  await enable();
-  const send = transport.send.bind(transport);
-  let count = 0;
-  transport.send = async (x) => {
-    count++;
-    await send(x);
-    throw Error('lost response');
-  };
-  await approve();
-  await mail.tick();
-  const id = first().id;
-  assert.equal(first().status, 'unknown');
-  await mail.tick();
-  await assert.rejects(approve());
-  await mail.dispatch({ op: 'reconcile', id });
-  assert.equal(first().status, 'sent');
-  assert.equal(count, 1);
-  assert.equal(first().providerId, undefined);
-  assert.equal(first().messageId, undefined);
+
+test('every new message stops automation even if later removed, failed sync is visible',async t=>{
+ const x=setup(t);await x.mail.action('enable',{});await x.mail.action('send',x.body());
+ x.messages.push({id:'reply',internalDate:'1767355200000',payload:{mimeType:'text/plain',body:{data:Buffer.from('Reply').toString('base64url')}}});
+ await x.mail.action('poll',{});assert.equal(x.mail.state().threads[0].replies[0].text,'Reply');
+ x.messages.pop();x.now('2026-02-01T12:00:00Z');await x.mail.tick();assert.equal(x.sent.length,1);assert.equal(x.mail.state().threads[0].followupStatus,'stopped');
+ x.threadFailure(true);await assert.rejects(x.mail.action('poll',{}),{code:'MAIL_SYNC_FAILED'});assert.equal(x.mail.state().threads[0].syncStatus,'failed');
 });
-test('durable intent survives termination after the point of no return', async (t) => {
-  const { mail, store, clock, enable, approve, first } = setup(t);
-  await enable();
-  await approve({ sendAt: new Date(clock() + 60000).toISOString() });
-  await mail.tick();
-  const intent = mail.get(first().id);
-  mail.save({ ...intent, status: 'sending', attemptAt: new Date(clock()).toISOString() });
-  await mail.close();
-  const restarted = new MailService({ store, clock });
-  assert.equal(restarted.get(intent.id).status, 'unknown');
-  await restarted.tick();
-  assert.equal(restarted.used(), 1);
-  await restarted.close();
+
+test('lost response cannot resend or follow up; exact sent message can be verified',async t=>{
+ const x=setup(t);await x.mail.action('enable',{});x.failure(true);await x.mail.action('send',x.body());
+ assert.equal(x.mail.state().threads[0].status,'unknown');await assert.rejects(x.mail.action('send',x.body()),{code:'MAIL_DUPLICATE'});
+ x.now('2026-02-01T12:00:00Z');await x.mail.tick();assert.equal(x.sent.length,1);
+ await x.mail.action('verify',{candidateId:'candidate'});assert.equal(x.mail.state().threads[0].status,'sent');assert.equal(x.mail.state().threads[0].followupStatus,'stopped');
 });
-test('a stop or revocation during async authorization prevents handoff to the provider', async (t) => {
-  for (const op of ['stop', 'block', 'disconnect']) {
-    const { mail, transport, enable, approve, first } = setup(t),
-      ready = Promise.withResolvers(),
-      proceed = Promise.withResolvers();
-    let requested = 0;
-    transport.send = async (x) => {
-      ready.resolve();
-      await proceed.promise;
-      x.beforeSend();
-      requested++;
-    };
-    await enable();
-    await approve();
-    await ready.promise;
-    await mail.dispatch({ op, address });
-    proceed.resolve();
-    await mail.tick();
-    assert.equal(requested, 0);
-    assert.ok(['blocked', 'cancelled'].includes(first().status));
-  }
+
+test('manual submission, disabled sending, changed account and process restart prevent follow-up',async t=>{
+ const x=setup(t);await x.mail.action('stop',{});await assert.rejects(x.mail.action('send',x.body()),{code:'MAIL_DISABLED'});
+ await x.mail.action('enable',{});await x.mail.action('send',x.body());x.now('2026-02-01T12:00:00Z');
+ const restarted=new Mail(x.store,x.gmail,{},{clock:()=>new Date('2026-02-01T12:00:00Z')});await restarted.tick();assert.equal(x.sent.length,1);assert.equal(restarted.state().enabled,false);
+ x.account('other@example.org');await x.mail.tick();assert.equal(x.sent.length,1);assert.equal(x.mail.state().enabled,false);
+ x.account('owner@example.org');await x.mail.action('enable',{});x.store.db.prepare("UPDATE news_candidates SET status='submitted' WHERE id='candidate'").run();await x.mail.tick();assert.equal(x.sent.length,1);assert.equal(x.mail.state().threads[0].followupStatus,'stopped');
 });
-test('only one approved follow-up after 14 days, same subject, thread and RFC reference', async (t) => {
-  const { mail, sent, follow, advance, first, transport } = setup(t);
-  const root = await sent();
-  await assert.rejects(follow(root.id));
-  advance(14 * day);
-  assert.equal(first().canFollow, true);
-  let followup;
-  const send = transport.send.bind(transport);
-  transport.send = async (x) => {
-    followup = x;
-    return send(x);
-  };
-  await follow(root.id);
-  await mail.tick();
-  assert.equal(first().status, 'sent');
-  assert.equal(followup.subject, root.subject);
-  assert.equal(followup.threadId, mail.get(root.id).threadId);
-  assert.equal(followup.inReplyTo, mail.get(root.id).messageId);
-  await mail.dispatch({ op: 'sync' });
-  assert.equal(first().reply, 'none');
-  await assert.rejects(follow(root.id));
-  await assert.rejects(follow(first().id));
-  assert.equal(mail.items().length, 2);
+
+test('daily quota includes legacy delivery reservations, optional follow-up requires both fields',async t=>{
+ const x=setup(t);await x.mail.action('enable',{});await assert.rejects(x.mail.action('send',x.body({reason:''})),{code:'BODY_INVALID'});
+ x.store.saveConfig({...x.store.config(),dailyDeliveries:1});await x.mail.action('send',x.body({followupText:'',reason:''}));
+ x.candidate('second');await assert.rejects(x.mail.action('send',x.body({candidateId:'second',to:'another@example.org',followupText:'',reason:''})),{code:'MAIL_LIMIT'});
+ assert.equal(x.mail.state().threads[0].followupStatus,'disabled');assert.equal(x.sent.length,1);
 });
-for (const kind of ['reply', 'auto', 'bounce', 'own', 'unknown', 'optout']) {
-  test('new thread event blocks scheduled follow-up and is idempotent: ' + kind, async (t) => {
-    const { mail, sent, follow, advance, clock, first, transport } = setup(t);
-    const root = await sent();
-    advance(14 * day);
-    await follow(root.id, { sendAt: new Date(clock() + 60000).toISOString() });
-    await mail.tick();
-    transport.record(mail.get(root.id).threadId, kind);
-    advance(60000);
-    await mail.tick();
-    assert.equal(first().status, 'blocked');
-    assert.equal(first().reply, kind === 'own' ? 'takeover' : kind);
-    await mail.dispatch({ op: 'sync' });
-    await mail.dispatch({ op: 'sync' });
-    assert.equal(mail.get(root.id).events.length, 1);
-    await assert.rejects(follow(root.id));
-    assert.equal(mail.used(), 0);
-  });
-}
-test('manual opt-out applies across products; mock history never becomes a Gmail intent', async (t) => {
-  const { mail, store, sent, approve, clock } = setup(t);
-  const root = await sent();
-  await mail.dispatch({ op: 'optout', id: root.id });
-  store.saveProduct(product('another', 'https://other.example/'));
-  await assert.rejects(approve({ productId: 'another' }));
-  const isolated = new MailService({
-    store,
-    clock,
-    mode: 'gmail',
-    transport: new SimulatedMailbox({ store, clock }),
-  });
-  assert.deepEqual(isolated.items(), []);
-  assert.equal(isolated.state().blocked.length, 0);
-  const auth = { mode: 'gmail', account: isolated.state().account, confirmed: true };
-  await isolated.dispatch({ ...auth, op: 'enable' });
-  await assert.rejects(
-    isolated.dispatch({ ...auth, op: 'approve', productId: 'another', draftId: 'd', to: address }),
-  );
-  await assert.rejects(isolated.dispatch({ op: 'simulate', id: root.id, kind: 'reply' }));
-  const actual = product('real', 'https://outreach.example/');
-  actual.demo = false;
-  store.saveProduct(actual);
-  for (const to of ['news@example.com', 'writer@sub.example.net', 'hello@example.org']) {
-    await assert.rejects(
-      isolated.dispatch({ ...auth, op: 'approve', productId: actual.id, draftId: 'd', to }),
-      /测试邮箱/,
-    );
-  }
-  assert.deepEqual(isolated.items(), []);
-  await isolated.close();
+
+test('stop during authorization prevents dispatch and preserves unknown result without replay',async t=>{
+ const x=setup(t);await x.mail.action('enable',{});let release;x.hold(new Promise(r=>release=r));
+ const sending=x.mail.action('send',x.body());await new Promise(r=>setImmediate(r));await x.mail.action('stop',{});release();await sending;
+ assert.equal(x.sent.length,0);assert.equal(x.mail.state().threads[0].status,'unknown');
 });
-test('failed sync stays visible, never permits an unchecked follow-up and never discloses diagnostics', async (t) => {
-  const { mail, transport, sent, advance, follow, first } = setup(t);
-  const root = await sent();
-  advance(14 * day);
-  transport.thread = async () => {
-    throw Error('private data');
-  };
-  await mail.dispatch({ op: 'sync' });
-  assert.ok(mail.state().error);
-  assert.equal(mail.state().lastSync, null);
-  await follow(root.id);
-  await mail.tick();
-  assert.equal(first().status, 'failed');
-  assert.ok(!JSON.stringify(mail.state()).includes('private data'));
-  assert.equal(mail.used(), 0);
+
+test('manual cancellation and opt-out while auth is pending prevent automatic dispatch',async t=>{
+ const x=setup(t);await x.mail.action('enable',{});await x.mail.action('send',x.body());
+ await x.mail.action('cancel',{candidateId:'candidate'});x.now('2026-02-01T12:00:00Z');await x.mail.tick();assert.equal(x.sent.length,1);
+ x.candidate('second');let release;x.hold(new Promise(resolve=>release=resolve));
+ const sending=x.mail.action('send',x.body({candidateId:'second',to:'second@example.org'}));
+ await new Promise(resolve=>setImmediate(resolve));await x.mail.action('block',{candidateId:'second'});release();await sending;assert.equal(x.sent.length,1);
 });
-test('polling only runs after opt-in and limits automatic checks to five-minute intervals', async (t) => {
-  const { mail, sent, transport, advance } = setup(t);
-  await sent();
-  let count = 0;
-  const thread = transport.thread.bind(transport);
-  transport.thread = async (x) => {
-    count++;
-    return thread(x);
-  };
-  await mail.tick();
-  assert.equal(count, 0);
-  await mail.dispatch({ op: 'settings', dailyLimit: 5, polling: true });
-  await mail.tick();
-  await mail.tick();
-  assert.equal(count, 1);
-  advance(300000);
-  await mail.tick();
-  assert.equal(count, 2);
+
+test('legacy and real delivery reservations share daily cap and sender changes need explicit enable',async t=>{
+ const x=setup(t);await x.mail.action('enable',{});assert.equal(x.mail.state().sender,'owner@example.org');
+ x.store.saveConfig({...x.store.config(),dailyDeliveries:1});
+ x.store.db.prepare("INSERT INTO editorial_intents VALUES('legacy','editor','topic','unknown','{}')").run();
+ x.store.db.prepare("INSERT INTO delivery_reservations VALUES('legacy','2026-01-01','initial')").run();
+ await assert.rejects(x.mail.action('send',x.body()),{code:'MAIL_LIMIT'});assert.equal(x.sent.length,0);
+ x.account('new@example.org');await assert.rejects(x.mail.action('send',x.body()),{code:'MAIL_ACCOUNT_CHANGED'});assert.equal(x.mail.state().sender,null);
 });
-function createLegacy(t, collision = false) {
-  const dir = temporary(t),
-    file = join(dir, 'reachbot-ai.sqlite');
-  const db = new DatabaseSync(file);
-  db.exec(
-    'PRAGMA application_id=0x52424149; PRAGMA user_version=1; CREATE TABLE config(workspace TEXT PRIMARY KEY,engine TEXT);CREATE TABLE products(id TEXT PRIMARY KEY,body TEXT);CREATE TABLE jobs(id TEXT PRIMARY KEY,body TEXT);',
-  );
-  db.prepare('INSERT INTO config VALUES(?,?)').run('test-workspace', 'antigravity');
-  db.prepare('INSERT INTO products VALUES(?,?)').run('p', JSON.stringify(product()));
-  db.prepare('INSERT INTO jobs VALUES(?,?)').run(
-    'first',
-    JSON.stringify({ id: 'first', status: 'done' }),
-  );
-  if (collision) db.exec('CREATE TABLE simulation_messages(id TEXT PRIMARY KEY)');
-  db.close();
-  chmodSync(file, 0o600);
-  return { dir, file };
-}
-test('v1 to v2 migration retains workspace, jobs, products and draft history', (t) => {
-  const { dir } = createLegacy(t);
-  const db = new Store(dir);
-  try {
-    assert.equal(db.workspace, 'test-workspace');
-    assert.equal(db.engine, 'antigravity');
-    assert.deepEqual(db.product('p'), product());
-    assert.equal(db.job('first').status, 'done');
-    assert.equal(db.db.prepare('PRAGMA user_version').get().user_version, 2);
-  } finally {
-    db.close();
-  }
+
+test('daily report keeps real sent, unknown and follow-up counts apart from controlled delivery facts',async t=>{
+ const {DailyReport}=await import('../src/daily-report.mjs');
+ const {Submission}=await import('../src/submission.mjs');
+ const x=setup(t);x.store.saveConfig({...x.store.config(),confirmed:true,timezone:'UTC'});
+ await x.mail.action('enable',{});await x.mail.action('send',x.body());
+ const report=new DailyReport({store:x.store,clock:()=>new Date('2026-01-01T12:00:00Z')});
+ const first=report.generate();assert.equal(first.realMail.sent,1);assert.equal(first.realMail.initial,1);assert.equal(first.realMail.followup,0);assert.equal(first.deliverySummary.sent,0);assert.equal(first.usage.deliveryUsed,1);
+ const projected=Submission.prototype.project.call({store:x.store,clock:()=>new Date('2026-01-01T12:00:00Z'),mode:'formal'});
+ assert.equal(projected.daily.used,1);assert.equal(projected.daily.remaining,2);
+ x.candidate('second');x.failure(true);await x.mail.action('send',x.body({candidateId:'second',to:'second@example.org',followupText:'',reason:''}));
+ const current=report.current();assert.equal(current.realMail.sent,1);assert.equal(current.realMail.unknown,1);assert.equal(current.deliverySummary.unknown,0);assert.equal(current.usage.deliveryUsed,2);assert.deepEqual(report.get(first.id),first);
+ x.messages.pop(); // The second candidate belongs to a separate conversation in Gmail.
+ x.failure(false);x.now('2026-01-15T12:00:00Z');await x.mail.tick();
+ const following=new DailyReport({store:x.store,clock:()=>new Date('2026-01-15T12:00:00Z')}).current();assert.equal(following.realMail.followup,1);assert.equal(following.realMail.sent,1);assert.equal(following.usage.deliveryUsed,1);
 });
-test('failed v1 migration rolls back schema and leaves all existing rows intact', (t) => {
-  const { dir, file } = createLegacy(t, true);
-  assert.throws(() => new Store(dir));
-  const db = new DatabaseSync(file, { readOnly: true });
-  try {
-    assert.equal(db.prepare('PRAGMA user_version').get().user_version, 1);
-    assert.equal(
-      db.prepare("SELECT count(*) AS count FROM sqlite_schema WHERE name='mail_items'").get().count,
-      0,
-    );
-    assert.equal(JSON.parse(db.prepare('SELECT body FROM products').get().body).id, 'p');
-  } finally {
-    db.close();
-  }
+
+
+test('permission interruption clears execution grant and reconnection alone cannot send follow-up',async t=>{
+ const x=setup(t);await x.mail.action('enable',{});await x.mail.action('send',x.body());
+ x.authorization(false);await assert.rejects(x.mail.action('poll',{}),{code:'MAIL_SYNC_FAILED'});assert.equal(x.mail.state().enabled,false);assert.equal(x.mail.state().sender,null);
+ x.authorization(true);x.now('2026-02-01T12:00:00Z');await x.mail.tick();assert.equal(x.sent.length,1);
+});
+
+test('a new reply between mailbox scan and due follow-up cancels dispatch',async t=>{
+ const x=setup(t);await x.mail.action('enable',{});await x.mail.action('send',x.body());
+ x.now('2026-01-16T12:00:00Z');
+ const read=x.gmail.thread;let calls=0;
+ x.gmail.thread=async id=>{
+  if(++calls===2)x.messages.push({id:'new',snippet:'No thanks'});
+  return read(id);
+ };
+ await x.mail.tick();assert.equal(calls,2);assert.equal(x.sent.length,1);
+ assert.equal(x.mail.state().threads[0].followupStatus,'stopped');
+});
+
+test('explicitly switching sender isolates old threads and rejects a stale compose window',async t=>{
+ const x=setup(t);await x.mail.action('enable',{});await x.mail.action('send',x.body());
+ await x.mail.action('stop',{});x.account('new@example.org');await x.mail.action('enable',{});
+ x.now('2026-02-01T12:00:00Z');await x.mail.tick();
+ assert.equal(x.sent.length,1);assert.equal(x.mail.state().enabled,true);
+ x.candidate('other');
+ await assert.rejects(x.mail.action('send',x.body({candidateId:'other',to:'other@example.org'})),{code:'MAIL_ACCOUNT_CHANGED'});
+ assert.equal(x.sent.length,1);
+});
+
+test('stop wins over a pending sender verification in another tab',async t=>{
+ const x=setup(t);let release;
+ x.gmail.profile=()=>new Promise(resolve=>release=resolve);
+ const enabling=x.mail.action('enable',{});
+ await x.mail.action('stop',{});release('owner@example.org');
+ await assert.rejects(enabling,{code:'MAIL_DISABLED'});
+ assert.equal(x.mail.state().enabled,false);
+});
+
+test('keychain refusal stops a multi-thread poll and timer retries, explicit enable starts a new session',async t=>{
+ const x=setup(t);
+ await x.mail.action('enable',{});
+ await x.mail.action('send',x.body());
+ x.candidate('second');
+ await x.mail.action('send',x.body({candidateId:'second',to:'another@example.net'}));
+ const sent=x.sent.length,activation=x.mail.activation;
+ let reads=0,retries=0,blocked=false;
+ x.gmail.retryKeychain=()=>{retries++;blocked=false};
+ x.gmail.profile=async()=>{
+  reads++;
+  if(!blocked){blocked=true;x.gmail.onKeychainBlocked('GMAIL_KEYCHAIN_DENIED')}
+  throw Object.assign(Error('denied'),{code:'GMAIL_KEYCHAIN_DENIED'});
+ };
+ await x.mail.tick();
+ assert.equal(reads,1);
+ assert.equal(x.mail.sessionEnabled,false);
+ assert.equal(x.mail.sender,null);
+ assert.equal(x.mail.activation,activation+1);
+ assert.equal(retries,0);
+ await x.mail.tick();await x.mail.tick();
+ assert.equal(reads,1);assert.equal(x.sent.length,sent);
+ assert.equal(x.mail.get('second').syncStatus,'never');
+ x.gmail.profile=async()=>{reads++;return 'owner@example.org'};
+ await x.mail.action('enable',{});
+ assert.equal(retries,1);assert.equal(reads,2);
+ assert.equal(x.mail.sessionEnabled,true);
+ assert.ok(x.mail.activation>activation+1);
+ assert.equal(x.sent.length,sent);
+});
+
+test('explicit mailbox retry may read messages while sending remains disabled',async t=>{
+ const x=setup(t);await x.mail.action('enable',{});await x.mail.action('send',x.body());
+ x.gmail.onKeychainBlocked('GMAIL_KEYCHAIN_CANCELLED');
+ let retries=0;x.gmail.retryKeychain=()=>retries++;
+ await x.mail.action('poll',{});
+ assert.equal(retries,1);assert.equal(x.mail.sessionEnabled,false);
+ assert.equal(x.mail.state().threads[0].syncStatus,'complete');
+});
+
+test('sync accepts Gmail canonical Message-ID rewrite when gmailId, threadId and addresses match',async t=>{
+ const x=setup(t);await x.mail.action('enable',{});await x.mail.action('send',x.body());
+ // Real Gmail rewrites custom Message-ID headers to @mail.gmail.com while keeping gmailId/threadId.
+ x.messages[0].payload.headers=[
+  {name:'Message-ID',value:'<CA-gmail-canonical-123@mail.gmail.com>'},
+  {name:'From',value:'Owner <owner@example.org>'},
+  {name:'To',value:'editor@example.org'}
+ ];
+ await x.mail.action('poll',{});
+ assert.equal(x.mail.state().threads[0].syncStatus,'complete');
+ assert.equal(x.mail.get('candidate').replyMessageId,'<CA-gmail-canonical-123@mail.gmail.com>');
+ // Mismatched recipient must still be rejected.
+ x.messages[0].payload.headers=[
+  {name:'Message-ID',value:'<CA-wrong@mail.gmail.com>'},
+  {name:'From',value:'owner@example.org'},
+  {name:'To',value:'someone-else@example.org'}
+ ];
+ await assert.rejects(x.mail.action('poll',{}),{code:'MAIL_SYNC_FAILED'});
 });
