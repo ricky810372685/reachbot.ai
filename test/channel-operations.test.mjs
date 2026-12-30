@@ -161,7 +161,7 @@ test('schema十原位保留并拒绝旧版九Store无版本写入，旧程序真
 
 
 test('四页全部模块按精确字节加载，严格CSP与静态越界拒绝保持',async t=>{
- const x=await fixture(t),files=['app.js','styles.css','favicon.svg','core/adapter.js','core/operations.js','core/i18n.js','core/market-time.js','core/submission.js','core/locales.js','core/task-locales.js','core/phrases.js','core/asset-locales.js','components/custom-select.js','components/modal.js','components/page-reload.js','components/next-step.js','components/ui.js','views/topbar.js','views/inbox-view.js','views/tasks-view.js','views/assets-view.js','views/settings-view.js'];
+ const x=await fixture(t),files=['startup.js','app.js','styles.css','favicon.svg','core/adapter.js','core/operations.js','core/i18n.js','core/market-time.js','core/submission.js','core/locales.js','core/task-locales.js','core/phrases.js','core/asset-locales.js','components/custom-select.js','components/modal.js','components/page-reload.js','components/next-step.js','components/ui.js','views/topbar.js','views/inbox-view.js','views/tasks-view.js','views/assets-view.js','views/settings-view.js'];
  const before=snapshot(x.app.store);
  for(const file of files){
   const response=await fetch(x.origin+'/'+file);assert.equal(response.status,200,file);

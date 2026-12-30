@@ -348,7 +348,17 @@ test('实际app刷新保持焦点及单请求，身份失效清空所有页面�
   // The previous startup path attempted to render all tabs before its first GET.
   const lookup=doc.getElementById;
   doc.getElementById=id=>{if(id==='library-profile-title')throw Error('unavailable hidden panel');return lookup(id)};
+  // If the startup module itself was unavailable, the application entry must
+  // provide a retry that preserves the project query and active fragment.
+  get('startup-retry').hidden=true;
   resetSettingsDraft();await import('../public/app.js?identity-dom-regression');await new Promise(resolve=>setImmediate(resolve));
+  assert.equal(get('startup-retry').hidden,false);
+  const previousReload=location.reload;
+  let recoveredUrl;
+  location.reload=()=>{recoveredUrl=location.href+location.hash};
+  get('startup-retry').onclick();
+  assert.equal(recoveredUrl,'http://127.0.0.1:4317/?projectId=current-project#inbox');
+  location.reload=previousReload;
   assert.equal(attempts,1);
   assert.equal(get('count-replies').textContent,'');
   assert.doesNotMatch(get('inbox-empty').textContent,/未知|Unknown/);

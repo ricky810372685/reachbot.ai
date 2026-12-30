@@ -5,9 +5,18 @@
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>DoMore · 渠道运营工作台</title>
   <link rel="icon" href="/favicon.svg" type="image/svg+xml">
-  <link rel="stylesheet" href="/styles.css">
+  <script type="module" src="/startup.js"></script>
+  <script type="module" src="/app.js"></script>
 </head>
 <body>
+  <div id="startup" class="empty-stage" role="status" aria-live="polite">
+    <div class="empty-stage-card">
+      <p id="startup-message">正在加载工作台… 若长时间没有响应，请刷新此页。</p>
+      <button type="button" class="btn-secondary" id="startup-retry" hidden>重新加载</button>
+      <noscript>请启用 JavaScript 后重新加载工作台。</noscript>
+    </div>
+  </div>
+  <div id="workbench" hidden>
   <header class="topbar">
     <div class="topbar-inner">
       <div class="project-switcher-wrap">
@@ -275,6 +284,6 @@
 
   <div id="toast" class="toast" role="status" aria-live="polite" hidden></div>
 
-  <script type="module" src="/app.js"></script>
+  </div>
 </body>
 </html>

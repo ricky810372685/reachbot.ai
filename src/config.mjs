@@ -1,6 +1,7 @@
 // 公开资源唯一登记；服务与源码入口只派生各自的读取投影。
 export const publicAssets=Object.freeze([
  {path:'/',file:'index.html',type:'text/html; charset=utf-8'},
+ {path:'/startup.js',file:'startup.js',type:'text/javascript; charset=utf-8'},
  {path:'/app.js',file:'app.js',type:'text/javascript; charset=utf-8'},
  {path:'/styles.css',file:'styles.css',type:'text/css; charset=utf-8'},
  {path:'/favicon.svg',file:'favicon.svg',type:'image/svg+xml'},

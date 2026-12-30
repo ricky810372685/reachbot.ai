@@ -36,12 +36,12 @@ async function connect(run, productId = 'default') {
   return {adapter, project:await adapter.refresh()};
 }
 
-test('除驱动设置与资料编辑外，其余 17 个前端文件与原版逐字节一致', () => {
+test('除启动、驱动设置与资料编辑外，其余 17 个前端文件与原版逐字节一致', () => {
   // components/app a774b4f54253779053015d3e82aaf131bfa2bf04, public tree dea9dc93
   const paths = readdirSync('public', {recursive:true, withFileTypes:true})
     .filter(item => item.isFile()).map(item => item.parentPath+'/'+item.name).sort();
-  assert.equal(paths.length, 23);
-  const allowed = ['public/app.js','public/components/modal.js','public/core/adapter.js','public/index.html','public/views/assets-view.js','public/views/settings-view.js'];
+  assert.equal(paths.length, 24);
+  const allowed = ['public/app.js','public/components/modal.js','public/core/adapter.js','public/index.html','public/startup.js','public/views/assets-view.js','public/views/settings-view.js'];
   assert.deepEqual(paths.filter(name=>allowed.includes(name)),allowed);
   const fingerprint = createHash('sha256');
   for (const name of paths.filter(name=>!allowed.includes(name))) fingerprint.update(name).update('\0').update(readFileSync(name));
@@ -213,4 +213,61 @@ test('驱动拒绝非法输入、无凭据请求和不可运行的 CLI，不改�
     assert.equal(run.app.store.db.prepare('SELECT COUNT(*) n FROM workbench_engine').get().n,0);
     assert.deepEqual(run.app.dispatch.list(),[]);
   } finally { await run.close(); }
+});
+
+
+// Browser privacy policy can reject the Storage getter before any method is called.
+// Preferences are optional. A direct product/view link must still start from HTTP.
+for(const unavailable of ['getter','getItem','setItem']){
+ test(`cold startup tolerates localStorage ${unavailable} denial and preserves the linked view`,async t=>{
+  const descriptor=Object.getOwnPropertyDescriptor(globalThis,'localStorage');
+  const denied=()=>{throw new DOMException('Storage unavailable','SecurityError')};
+  let accesses=0,reads=0,writes=0;
+  const storage={
+   getItem(){reads++;if(unavailable==='getItem')return denied();return null;},
+   setItem(){writes++;if(unavailable==='setItem')return denied();}
+  };
+  Object.defineProperty(globalThis,'localStorage',{configurable:true,get(){accesses++;return unavailable==='getter'?denied():storage;}});
+  t.after(()=>{if(descriptor)Object.defineProperty(globalThis,'localStorage',descriptor);else delete globalThis.localStorage;});
+  const run=await startWorkbench(isolated,{parent:workspace(t),port:0});
+  t.after(()=>run.close());
+  const home=await fetch(run.url);
+  const location=new URL(home.url);location.hash='#settings';
+  const requests=[];
+  const adapter=createWorkbenchAdapter({
+   location,history:{replaceState(_state,_title,hash){location.hash=hash;}},
+   fetch:(path,options={})=>{requests.push([path,options.method??'GET']);return fetch(new URL(path,location),options);}
+  });
+  assert.equal(accesses,1);
+  assert.doesNotThrow(()=>adapter.restoreUiState());
+  assert.equal(adapter.state.currentView,'settings');
+  const project=await adapter.refresh();
+  assert.equal(project.id,run.projectId);
+  assert.equal(adapter.state.trusted,true);
+  assert.equal(project.mail.enabled,false);
+  assert.deepEqual(requests,[['/api/channel-state','GET']]);
+  assert.doesNotThrow(()=>adapter.setView('assets'));
+  assert.equal(adapter.state.currentView,'assets');
+  assert.equal(location.hash,'#assets');
+  assert.equal(reads,unavailable==='getter'?0:1);
+  assert.equal(writes,unavailable==='getter'?0:1);
+  assert.equal(run.app.gmail.state().connected,false);
+  assert.equal(run.app.queue.list().length,0);
+ });
+}
+
+test('an explicit storage choice bypasses an unavailable browser Storage getter',()=>{
+ const descriptor=Object.getOwnPropertyDescriptor(globalThis,'localStorage');
+ let accesses=0,reads=0,writes=0;
+ Object.defineProperty(globalThis,'localStorage',{configurable:true,get(){accesses++;throw new DOMException('Storage unavailable','SecurityError');}});
+ try{
+  const location=new URL('http://127.0.0.1/?projectId=isolated-storage#tasks');
+  const disabled=createWorkbenchAdapter({location,storage:null});
+  disabled.restoreUiState();disabled.persistUiState();
+  assert.equal(disabled.state.currentView,'tasks');
+  const injected=createWorkbenchAdapter({location,storage:{getItem(){reads++;return JSON.stringify({currentView:'assets'});},setItem(){writes++;}}});
+  injected.restoreUiState();injected.persistUiState();
+  assert.equal(injected.state.currentView,'tasks');
+  assert.equal(accesses,0);assert.equal(reads,1);assert.equal(writes,1);
+ }finally{if(descriptor)Object.defineProperty(globalThis,'localStorage',descriptor);else delete globalThis.localStorage;}
 });

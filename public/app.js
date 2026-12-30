@@ -12,6 +12,14 @@ import {renderSettingsView,bindSettingsEvents,resetSettingsDraft,hasSettingsDraf
 import {renderNextStep} from './components/next-step.js';
 import {createPageReload,createAutomaticUpdate} from './components/page-reload.js';
 
+// Module scripts run in document order. If the small startup entry itself
+// failed to load, retain a working retry that preserves the URL and tab.
+const startupRetry=document.getElementById('startup-retry');
+if(startupRetry?.hidden){
+ document.getElementById('startup-message').textContent='启动程序未能加载，请重新加载工作台。';
+ startupRetry.onclick=()=>window.location.reload();
+ startupRetry.hidden=false;
+}
 const adapter=createWorkbenchAdapter();
 const statusBar=document.createElement('section');statusBar.id='read-status';statusBar.className='read-status';statusBar.setAttribute('role','status');statusBar.hidden=true;
 const statusMessage=document.createElement('span');statusMessage.id='read-message';statusMessage.className='read-status-message';
@@ -300,7 +308,7 @@ document.addEventListener('visibilitychange',()=>{if(!document.hidden)void follo
 
 // Install recovery and draft protection before any view renders. Start the read
 // independently so a broken placeholder cannot prevent the first request.
-void refresh();
+export const initialRead=refresh();
 try{
  applyLanguageToDom(adapter.currentProject().name,syncAllCustomSelects);
  onNavigate(adapter.state.currentView);
