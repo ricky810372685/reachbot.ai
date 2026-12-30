@@ -78,8 +78,12 @@ export function createApp({dataPath,projectId,projectRoot=fileURLToPath(new URL(
  const dispatch=new MahDispatch({...mahOptions,store,projectRoot,projectId});
  enginePreference.attach(dispatch);
  const generate=dispatch.generate.bind(dispatch);
- const library=new Library(store,()=>products.get(productId),libraryOptions);
- const briefs=new ProductBriefs(store,library,()=>products.get(productId),libraryOptions.generateBrief??((site,language,bindTask)=>generateBrief(site,language,{generate,bindTask})),dispatch);
+ const getProduct=()=>products.get(productId);
+ const library=new Library(store,getProduct,libraryOptions);
+ const prepareBrief=libraryOptions.generateBrief??((site,language,bindTask)=>generateBrief(site,language,{
+  generate,bindTask,productName:getProduct().name
+ }));
+ const briefs=new ProductBriefs(store,library,getProduct,prepareBrief,dispatch);
  const gmail=new Gmail(store,gmailOptions);
  const mail=new Mail(store,gmail,library,mailOptions);
  const live=new LiveDiscovery(store,{...liveOptions,planner:liveOptions.planner??(input=>planMarkets(input,{generate})),channelOptions:{...liveOptions.channelOptions,score:liveOptions.channelOptions?.score??(input=>scoreChannels(input,{generate}))},context:()=>{
