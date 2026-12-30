@@ -127,7 +127,10 @@ async function refresh() {
   const start = revision;
   polling = true;
   try {
-    const response = await fetch('/api/state', { cache: 'no-store' });
+    const response = await fetch('/api/state', {
+      cache: 'no-store',
+      signal: AbortSignal.timeout(8000),
+    });
     if (!response.ok) throw Error();
     const next = await response.json();
     if (revision !== start || postBusy) return;
@@ -147,10 +150,11 @@ async function refresh() {
     if (disconnected || JSON.stringify(next) !== JSON.stringify(state)) apply(next);
     disconnected = false;
   } catch {
+    if (revision !== start || postBusy) return;
     if (!state || !app.querySelector('.topbar')) {
       state = null;
       app.innerHTML =
-        '<div class="boot"><span class="brand-mark">r</span><p>暂时无法打开工作台，请检查本地服务。</p><button class="button" type="button" data-action="reload">重新连接</button></div>';
+        '<div class="boot"><span class="brand-mark">r</span><p>暂时无法连接本机服务，正在自动重试。</p><button class="button" type="button" data-action="reload">重新连接</button></div>';
     } else if (!disconnected) notify('工作台暂时断开连接。已保留当前内容，正在重连。', true);
     disconnected = true;
   } finally {

@@ -1,4 +1,5 @@
 import test from 'node:test';
+import { request } from 'node:http';
 import assert from 'node:assert/strict';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -223,6 +224,69 @@ test('a scheduling error is visible and does not interrupt the independent mailb
   assert.doesNotMatch(JSON.stringify(result), /private diagnostic/);
   scheduler.tick = tick;
   assert.equal((await f.tick()).scheduleError, '');
+});
+
+test('links open only the public home document, never cross-site data, subresources or actions', async (t) => {
+  const f = await fixture(t);
+  const { origin } = f.instance();
+  // Use node:http to preserve navigation metadata as sent by a browser.
+  function open(path, changes = {}, method = 'GET') {
+    return new Promise((resolve, reject) => {
+      const req = request(
+        origin + path,
+        {
+          method,
+          headers: {
+            'sec-fetch-site': 'cross-site',
+            'sec-fetch-mode': 'navigate',
+            'sec-fetch-dest': 'document',
+            'sec-fetch-user': '?1',
+            ...changes,
+          },
+        },
+        (res) => {
+          let text = '';
+          res.setEncoding('utf8');
+          res.on('data', (part) => {
+            text += part;
+          });
+          res.on('end', () => resolve({ status: res.statusCode, headers: res.headers, text }));
+        },
+      );
+      req.on('error', reject);
+      req.end();
+    });
+  }
+  const state = await f.get();
+  const link = await open('/');
+  assert.equal(link.status, 200);
+  assert.match(link.headers['content-type'], /^text\/html/);
+  assert.match(link.headers['content-security-policy'], /frame-ancestors 'none'/);
+  assert.match(link.text, /src="\/app.js"/);
+  assert.ok(!link.text.includes(state.token));
+  for (const path of ['/api/state', '/app.js', '/style.css', '/icon.svg']) {
+    assert.equal((await open(path)).status, 403);
+  }
+  for (const changes of [
+    { host: 'foreign.example' },
+    { origin: 'https://unrelated.example' },
+    { 'sec-fetch-mode': 'no-cors' },
+    { 'sec-fetch-dest': 'iframe' },
+    { 'sec-fetch-dest': 'empty' },
+  ])
+    assert.equal((await open('/', changes)).status, 403);
+  assert.equal(
+    (
+      await open(
+        '/api/mail',
+        { origin, 'x-reachbot-token': state.token, 'content-type': 'application/json' },
+        'POST',
+      )
+    ).status,
+    403,
+  );
+  assert.deepEqual(f.calls, []);
+  assert.equal((await f.get()).mail.enabled, false);
 });
 
 test('HTTP boundaries reject cross-origin calls, wrong mode and obsolete actions without dispatching delivery', async (t) => {

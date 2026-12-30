@@ -152,10 +152,11 @@ async function openUI(initial = state(), handlePost, options = {}) {
     }
     static revokeObjectURL() {}
   }
-  const optionsSnapshot = () => options.onStateRead;
+  const { onStateRead } = options;
   const context = vm.createContext({
     document,
     URL: BrowserURL,
+    AbortSignal: options.abortSignal ?? AbortSignal,
     Blob,
     navigator: {
       clipboard: {
@@ -187,9 +188,9 @@ async function openUI(initial = state(), handlePost, options = {}) {
         /^\/api\/(state|engine|create|confirm|run|edit|cancel|schedule|mail)$/,
         'only standalone API routes',
       );
-      if (url === '/api/state' && optionsSnapshot()) {
+      if (url === '/api/state' && onStateRead) {
         const snapshot = copy(server);
-        await optionsSnapshot()(snapshot);
+        await onStateRead(snapshot, options.signal);
         return {
           ok: true,
           async json() {
@@ -782,6 +783,27 @@ test('ineligible thread cannot submit a followup even when a stale form is dispa
   );
   assert.equal(ui.requests.length, 0);
   assert.match(ui.message, /不满足跟进条件/);
+});
+
+test('a stalled initial state request times out and the next poll opens the workbench', async () => {
+  let reads = 0;
+  const timeouts = [];
+  const ui = await openUI(state(), undefined, {
+    abortSignal: {
+      timeout(ms) {
+        timeouts.push(ms);
+        return AbortSignal.abort(new DOMException('Timed out', 'TimeoutError'));
+      },
+    },
+    onStateRead: async (_, signal) => {
+      if (++reads === 1) signal.throwIfAborted();
+    },
+  });
+  assert.deepEqual(timeouts, [8000]);
+  assert.match(ui.html, /正在自动重试/);
+  await ui.poll();
+  assert.match(ui.html, /收件与待办/);
+  assert.equal(ui.requests.length, 0);
 });
 
 test('a late pre-stop state poll cannot re-enable the displayed mailbox', async () => {

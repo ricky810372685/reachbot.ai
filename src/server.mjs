@@ -64,11 +64,18 @@ export async function start({
       "default-src 'self'; frame-ancestors 'none'; object-src 'none'; base-uri 'none'; form-action 'none'; img-src 'self' data:",
     );
     try {
+      // A link from another site may open only the public HTML shell in a tab.
+      // Keep the host and origin checks for all requests, including this one.
+      const homeNavigation =
+        req.method === 'GET' &&
+        req.url === '/' &&
+        req.headers['sec-fetch-mode'] === 'navigate' &&
+        req.headers['sec-fetch-dest'] === 'document';
       if (
         !origin ||
         'http://' + req.headers.host !== origin ||
         (req.headers.origin && req.headers.origin !== origin) ||
-        req.headers['sec-fetch-site'] === 'cross-site'
+        (req.headers['sec-fetch-site'] === 'cross-site' && !homeNavigation)
       )
         throw new PublicError('请使用本机工作台地址。', 403);
       if (req.method === 'GET' && publicFiles.has(req.url)) {
